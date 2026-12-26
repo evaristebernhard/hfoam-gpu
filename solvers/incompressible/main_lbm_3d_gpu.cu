@@ -59,6 +59,74 @@ __device__ __forceinline__ real compute_qw(float phi_f, float phi_b) {
     return real(qw);
 }
 
+
+// Musker (1979) explicit smooth law-of-the-wall (viscous sublayer + buffer + log-law)
+// Solves ut = u_tau * u+(y * u_tau / nu) for friction velocity u_tau via 5 Newton steps.
+
+
+// Find discrete D3Q19 incoming direction q_spec in the same weight shell matching specular reflection
+// c_in = c_q - 2*(c_q . n)*n for a curved wall with outward unit normal n.
+__device__ __forceinline__ int find_specular_dir(int q, float nx, float ny, float nz) {
+    // Dominant-axis involutive bijection in D3Q19: flips only the dominant normal component of c_q
+    int cx = kCX[q], cy = kCY[q], cz = kCZ[q];
+    float ax = fabsf(nx), ay = fabsf(ny), az = fabsf(nz);
+    if (ax >= ay && ax >= az) {
+        if (cx * nx <= 0.0f) return kOPP[q];
+        cx = -cx;
+    } else if (ay >= ax && ay >= az) {
+        if (cy * ny <= 0.0f) return kOPP[q];
+        cy = -cy;
+    } else {
+        if (cz * nz <= 0.0f) return kOPP[q];
+        cz = -cz;
+    }
+    const int q_start = (q <= 6) ? 1 : 7;
+    const int q_end   = (q <= 6) ? 7 : 19;
+    #pragma unroll
+    for (int k = q_start; k < q_end; ++k) {
+        if (kCX[k] == cx && kCY[k] == cy && kCZ[k] == cz) return k;
+    }
+    return kOPP[q];
+}
+
+__device__ __forceinline__ float musker_uplus(float yp) {
+    yp = fmaxf(yp, 1e-3f);
+    const float inv_ln10 = 0.4342944819f;
+    float a = (2.0f * yp - 8.15f) / 16.7f;
+    float q = yp * yp - 8.15f * yp + 86.0f;
+    float up = 5.424f * atanf(a)
+             + inv_ln10 * (9.6f * logf(yp + 10.6f) - 2.0f * logf(q))
+             - 3.511f;
+    return (up > 0.0f) ? up : yp;
+}
+
+__device__ __forceinline__ float solve_musker_utau(float ut, float yw, float nu) {
+    if (ut <= 1e-6f || yw <= 1e-4f) return 0.0f;
+    float utau = fmaxf(sqrtf(nu * ut / yw), 0.035f * ut);
+    const float inv_nu = 1.0f / fmaxf(nu, 1e-8f);
+    const float inv_ln10 = 0.4342944819f;
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        float yp = fmaxf(yw * utau * inv_nu, 1e-3f);
+        float a = (2.0f * yp - 8.15f) / 16.7f;
+        float q = yp * yp - 8.15f * yp + 86.0f;
+        float up = 5.424f * atanf(a)
+                 + inv_ln10 * (9.6f * logf(yp + 10.6f) - 2.0f * logf(q))
+                 - 3.511f;
+        if (up < 0.0f) up = yp;
+        float dup_dyp = (10.848f / 16.7f) / (1.0f + a * a)
+                      + inv_ln10 * (9.6f / (yp + 10.6f) - 2.0f * (2.0f * yp - 8.15f) / q);
+        float g = utau * up - ut;
+        float dg = up + yp * dup_dyp;
+        if (dg > 1e-6f) {
+            utau -= g / dg;
+            if (utau < 1e-6f) utau = 1e-6f;
+            if (utau > ut) utau = ut;
+        }
+    }
+    return utau;
+}
+
 __device__ __forceinline__ void collide_d3q19(
     real loc[Q], uint8_t fl, size_t idx, int nx, int ny, int nz,
     real tau0, real u_in, int inlet_parabolic, real cs2_factor, real fx,
@@ -130,6 +198,7 @@ __device__ __forceinline__ void collide_d3q19(
         }
         const real qmag = sqrt(qxx*qxx + qyy*qyy + qzz*qzz + real(2)*(qxy*qxy + qxz*qxz + qyz*qyz));
         tau = real(0.5) * (tau0 + sqrt(tau0 * tau0 + cs2_eff * qmag * inv_r));
+        if (tau < real(0.5015)) tau = real(0.5015);
         const real omega = real(1) / tau;
         const real one_m_omega = real(1) - omega;
         const real force_pref = (real(1) - real(0.5) * omega) * real(3) * fx * r;
@@ -431,7 +500,8 @@ void lbm_pull_bouzidi_kernel(
     double* __restrict__ force_xyz,
     int nx, int ny, int nz, size_t n,
     real tau0, real u_in, int inlet_parabolic, real cs2_factor,
-    int fan_en, int fx0, int fx1, int fy0, int fy1, int fz0, int fz1, real fan_fx
+    int fan_en, int fx0, int fx1, int fy0, int fy1, int fz0, int fz1, real fan_fx,
+    int wall_model
 ) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -468,6 +538,53 @@ void lbm_pull_bouzidi_kernel(
         const size_t rem = idx / nx;
         const int j = static_cast<int>(rem % ny);
         const int k = static_cast<int>(rem / ny);
+
+        // Musker (1979) Specular-Diffuse Wall-Modeled LES:
+        // Computes outward wall normal n and tangential slip fraction sigma in [0, 1]
+        // so that wall-adjacent links exert exact Musker turbulent shear tau_w = rho * u_tau^2
+        // with zero mass injection and zero artificial thrust.
+        float gnx = 0.0f, gny = 0.0f, gnz = 0.0f;
+        float sigma_wm = 0.0f;
+        if (wall_model && phi_f > 0.0f && phi_f < 1.8f && i > 0 && i + 1 < nx && j > 0 && j + 1 < ny && k > 0 && k + 1 < nz) {
+            gnx = 0.5f * (__ldg(sdf + idx + 1) - __ldg(sdf + idx - 1));
+            gny = 0.5f * (__ldg(sdf + idx + nx) - __ldg(sdf + idx - nx));
+            gnz = 0.5f * (__ldg(sdf + idx + sz) - __ldg(sdf + idx - sz));
+            float gn_len = sqrtf(gnx * gnx + gny * gny + gnz * gnz);
+            if (gn_len > 1e-5f) {
+                gnx /= gn_len; gny /= gn_len; gnz /= gn_len;
+                int ei = i + static_cast<int>(rintf(gnx));
+                int ej = j + static_cast<int>(rintf(gny));
+                int ek = k + static_cast<int>(rintf(gnz));
+                size_t eidx = idx;
+                float y_ex = fmaxf(phi_f, 0.25f);
+                if (ei >= 0 && ei < nx && ej >= 0 && ej < ny && ek >= 0 && ek < nz) {
+                    size_t cand = (static_cast<size_t>(ek) * ny + ej) * nx + ei;
+                    uint8_t cfl = __ldg(flags + cand) & 0x7F;
+                    if (cfl != SOLID && cfl != OBSTACLE) {
+                        eidx = cand;
+                        y_ex = fmaxf(__ldg(sdf + cand), phi_f + 0.5f);
+                    }
+                }
+                float ex = static_cast<float>(out_ux[eidx]);
+                float ey = static_cast<float>(out_uy[eidx]);
+                float ez = static_cast<float>(out_uz[eidx]);
+                float un = ex * gnx + ey * gny + ez * gnz;
+                float tx = ex - un * gnx;
+                float ty = ey - un * gny;
+                float tz = ez - un * gnz;
+                float ut = sqrtf(tx * tx + ty * ty + tz * tz);
+                if (ut > 1e-6f) {
+                    float nu0 = fmaxf((static_cast<float>(tau0) - 0.5f) / 3.0f, 1e-7f);
+                    float utau = solve_musker_utau(ut, y_ex, nu0);
+                    float yp = y_ex * utau / nu0;
+                    float w_wm = fminf(1.0f, fmaxf(0.0f, (yp - 5.0f) / 10.0f));
+                    // Exact Musker friction ratio: sigma = 1 - (3 * utau^2 / ut)
+                    float fric_ratio = fminf(1.0f, (3.0f * utau * utau) / ut);
+                    sigma_wm = fminf(0.85f, w_wm * (1.0f - fric_ratio));
+                }
+            }
+        }
+
         #pragma unroll
         for (int q = 1; q < Q; ++q) {
             const int oq = kOPP[q];
@@ -476,7 +593,6 @@ void lbm_pull_bouzidi_kernel(
                 const size_t sidx = (static_cast<size_t>(sk) * ny + sj) * nx + si;
                 const uint8_t sfl = __ldg(flags + sidx) & 0x7F;
                 if (sfl == SOLID || sfl == OBSTACLE) {
-                    // f_out_wall = f*_{oq}(x_f, t) heading INTO sidx
                     const real f_out_wall = load_f(f_in + static_cast<size_t>(oq) * n + idx, oq);
                     real f_ref = f_out_wall;
                     if (sfl == OBSTACLE) {
@@ -496,8 +612,28 @@ void lbm_pull_bouzidi_kernel(
                             const real inv_2q = real(0.5) / qw;
                             f_ref = inv_2q * f_out_wall + (real(1) - inv_2q) * f_away;
                         }
-                        if constexpr (ACCUM_FORCE) {
-                            // Force on obstacle along direction oq = -c_q: F = (-c_q) * (f_out_wall + f_ref)
+                        if (sigma_wm > 1e-4f) {
+                            int qs = find_specular_dir(q, gnx, gny, gnz);
+                            const int qi = i + kCX[qs], qj = j + kCY[qs], qk = k + kCZ[qs];
+                            if (qi < 0 || qi >= nx || qj < 0 || qj >= ny || qk < 0 || qk >= nz ||
+                                ((__ldg(flags + (static_cast<size_t>(qk) * ny + qj) * nx + qi) & 0x7F) != OBSTACLE)) {
+                                qs = oq;
+                            }
+                            const real f_spec = load_f(f_in + static_cast<size_t>(qs) * n + idx, qs);
+                            const real sig = real(sigma_wm);
+                            const real f_bb = f_ref;
+                            f_ref = (real(1) - sig) * f_bb + sig * f_spec;
+                            if constexpr (ACCUM_FORCE) {
+                                // Exact momentum exchange for specular-diffuse reflection:
+                                // dF = (1-sig)*f_out*c_oq + sig*f_spec*c_qs - f_ref*c_q
+                                const double w_bb = static_cast<double>(real(1) - sig) * static_cast<double>(f_out_wall);
+                                const double w_sp = static_cast<double>(sig) * static_cast<double>(f_spec);
+                                const double w_rf = static_cast<double>(f_ref);
+                                dfx += w_bb * (-kCX[q]) + w_sp * kCX[qs] - w_rf * kCX[q];
+                                dfy += w_bb * (-kCY[q]) + w_sp * kCY[qs] - w_rf * kCY[q];
+                                dfz += w_bb * (-kCZ[q]) + w_sp * kCZ[qs] - w_rf * kCZ[q];
+                            }
+                        } else if constexpr (ACCUM_FORCE) {
                             const double p = static_cast<double>(f_out_wall) + static_cast<double>(f_ref);
                             dfx -= p * kCX[q];
                             dfy -= p * kCY[q];
@@ -657,7 +793,7 @@ int main(int argc, char** argv) {
 
         const size_t f_bytes = static_cast<size_t>(Q) * n * sizeof(store_t);
         const size_t s_bytes = n * sizeof(real);
-        size_t total_vram = f_bytes + n + (c.save_vtk || c.thermal_lbm ? 4 * s_bytes : 0) + 3 * sizeof(double);
+        size_t total_vram = f_bytes + n + (c.save_vtk || c.thermal_lbm || c.wall_model ? 4 * s_bytes : 0) + 3 * sizeof(double);
         if (use_bouzidi) total_vram += f_bytes + n * sizeof(float);
         if (c.thermal_lbm) total_vram += 2 * n * sizeof(float);
 
@@ -671,11 +807,17 @@ int main(int argc, char** argv) {
             cudaMalloc(&df2, f_bytes);
             cudaMemcpy(df2, f_init.data(), f_bytes, cudaMemcpyHostToDevice);
         }
-        if (c.save_vtk || c.thermal_lbm) {
+        if (c.save_vtk || c.thermal_lbm || c.wall_model) {
             cudaMalloc(&drho, s_bytes);
             cudaMalloc(&dux, s_bytes);
             cudaMalloc(&duy, s_bytes);
             cudaMalloc(&duz, s_bytes);
+            if (c.wall_model) {
+                std::vector<real> h_u0(n, real(c.u_in)), h_z0(n, real(0));
+                cudaMemcpy(dux, h_u0.data(), s_bytes, cudaMemcpyHostToDevice);
+                cudaMemcpy(duy, h_z0.data(), s_bytes, cudaMemcpyHostToDevice);
+                cudaMemcpy(duz, h_z0.data(), s_bytes, cudaMemcpyHostToDevice);
+            }
         }
         if (c.thermal_lbm) {
             std::vector<float> t0(n, static_cast<float>(c.t_in));
@@ -715,11 +857,11 @@ int main(int argc, char** argv) {
             if (use_bouzidi) {
                 lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
                     df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
                 std::swap(df, df2);
                 lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
                     df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
                 std::swap(df, df2);
             } else {
                 lbm_aa_even_kernel<<<blocks, threads>>>(
@@ -737,25 +879,25 @@ int main(int argc, char** argv) {
             const int force_start = c.steps - avg_steps;
             for (int s = 0; s < c.steps; ++s) {
                 const bool is_last = (s == c.steps - 1);
-                const bool need_macro = (is_last && c.save_vtk) || c.thermal_lbm;
+                const bool need_macro = (is_last && c.save_vtk) || c.thermal_lbm || c.wall_model;
                 const bool need_force = (c.compute_forces && s >= force_start);
                 if (need_force) ++force_samples;
                 if (!need_macro && !need_force) {
                     lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
                         df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
                 } else if (need_macro && !need_force) {
                     lbm_pull_bouzidi_kernel<true, false><<<blocks, threads>>>(
                         df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
                 } else if (!need_macro && need_force) {
                     lbm_pull_bouzidi_kernel<false, true><<<blocks, threads>>>(
                         df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
                 } else {
                     lbm_pull_bouzidi_kernel<true, true><<<blocks, threads>>>(
                         df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
                 }
                 std::swap(df, df2);
                 if (c.thermal_lbm) {

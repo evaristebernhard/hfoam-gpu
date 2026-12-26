@@ -50,6 +50,10 @@ if(HFOAM_BUILD_THERMAL)
   add_executable(hfoam_thermal_3d_gpu solvers/thermal/main_thermal_3d_gpu.cu)
   target_include_directories(hfoam_thermal_3d_gpu PRIVATE ${HFOAM_INCLUDE_DIRS})
   target_compile_options(hfoam_thermal_3d_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+
+  add_executable(hfoam_cht_3d_gpu solvers/thermal/main_cht_3d_gpu.cu)
+  target_include_directories(hfoam_cht_3d_gpu PRIVATE )
+  target_compile_options(hfoam_cht_3d_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
 endif()
 
 option(HFOAM_BUILD_INCOMPRESSIBLE "Build 3D D3Q19 incompressible LBM solvers" ON)
