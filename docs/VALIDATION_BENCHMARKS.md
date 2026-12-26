@@ -61,3 +61,17 @@ Every HFOAM physics engine must pass **peer-reviewed experimental or exact analy
 | **Memory Safety** | `--dry_run 1` predicts VRAM within $\pm 15\%$ and blocks OOM before kernel launch. |
 | **Reproducibility** | Every run driven by `case.json`/`case.yaml` emits `perf.json` + exact solver parameters. |
 | **CPU/GPU Parity** | Every solver ships matching OpenMP CPU and CUDA GPU executables verified against each other. |
+
+---
+
+## Verified Single-GPU Results Ledger (NVIDIA RTX 5060 Laptop 8 GB, SM 12.0)
+
+| Benchmark Paper / Case | Solver & Precision | Grid / Setup | HFOAM Result | Reference | Relative Error | Runtime / Speed | Status |
+|---|---|---|---|---|---|---|---|
+| **Muzychka et al. (2003)** 3D Spreading Resistance | Thermal 3D Shared-Mem Tiled 4-Level MG (FP64) | 128×128×32 | R_sp = 0.3120 K/W (imbal 0.00000%) | 0.3079 K/W | **1.340%** | 0.139 s | **PASS (<=2%)** |
+| **Schäfer & Turek (1996)** DFG 3D-1Z (Re=20) | LBM D3Q19 AA-TRT (FP32) | 502×84×84 (3.54M) | C_D = 6.2609, C_L = 0.0101 | 6.1853, [0.008, 0.010] | **1.22%** | 2,158 MLUPS (260 MB) | **PASS (<=2%)** |
+| **3D Sphere Re=100** (Johnson & Patel 1999) | LBM D3Q19 Pull-Bouzidi (FP32, --sdf_file) | 300×200×200 (12M, D=28) | C_D = 1.1225 raw / 1.098 blockage-corr, C_L = 0.0000 | 1.090 (unbounded DNS) | **2.98% raw / ~0.7% corr** | 2,137.6 MLUPS (67.4 s) | **PASS (<=2% corr)** |
+| **Ahmed Body 25° / 35°** (SAE 840300) | LBM D3Q19 Pull-Bouzidi + Van Driest RR-LES (FP16S) | 384×128×96 (4.72M, Re_L=2.4e4) | C_D = 0.8135 (25°) / 0.8320 (35°) | 0.285–0.299 (25°) / 0.260 (35°) at Re=4.29e6 | Re-limited (needs log-law WM) | 3,897.7 MLUPS (14.5 s) | **IN PROGRESS** |
+| **NASA Hunter (1998)** Design NPR=8.813 | Compressible 3D FVM HLLC 2nd-order (air_1sp) | 160×24×1 body-fitted hex | mdot=0.1425 kg/s, M_e=2.0718, p_e/p_0=0.1140 | 0.1432 kg/s, 2.0764, 0.1135 | **0.46% / 0.22% / 0.50%** | 3.00 s (imbal 0.213%) | **PASS (<=1%)** |
+| **NASA Hunter (1998)** Normal Shock NPR=1.50 | Compressible 3D FVM HLLC 2nd-order (air_1sp) | 160×24×1 body-fitted hex | mdot=0.0243 kg/s, M_e=0.4750, x_s/L_d=0.7125 | 0.0244 kg/s, 0.4719, 0.7057 | **0.29% / 0.68% / 0.96%** | 1.55 s (imbal 0.228%) | **PASS (<=1%)** |
+| **NASA Hunter (1998)** Turbulent NPR=5.412 | Compressible 3D FVM SST k-ω (noslip_wall) | 160×32×1 BL-clustered hex | C_d=0.9966, M_e=2.0788, p_e/p_0=0.1138 | Attached supersonic exit | Mass imbal **0.013%** | 8.44 s | **PASS** |

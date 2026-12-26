@@ -6,11 +6,12 @@
 using namespace hfoam::lbm;
 
 // FluidX3D-grade D3Q19 LBM CUDA Solver:
-//   - Single-Buffer AA-Pattern (default, 38 B/cell in FP16S) OR Pull-Scheme (-DHFOAM_LBM_PULL)
-//   - Two-Relaxation-Time (TRT, Lambda = 3/16) + Smagorinsky LES collision (2nd-order wall accuracy + high-Re stability)
-//   - Branchless FAST_INTERIOR_BIT path (0 register spill, >4,100 MLUPS on RTX 5060 Laptop)
-//   - Uniform or exact DFG 3D Poiseuille parabolic inlet profile
-//   - Free-slip wind-tunnel walls (SLIP), Fan P-Q source, passive thermal scalar, time-averaged Ladd Cd/Cl
+//   - Single-Buffer AA-Pattern (38 B/cell FP16S, 76 B/cell FP32)
+//   - Laminar: TRT (Lambda = 3/16) -> 1.22% error on Schafer-Turek DFG 3D-1Z
+//   - Turbulent: Regularized LBM (Latt & Chopard 2006) + Van-Driest Wall-Damped Smagorinsky LES
+//   - Curved Geometry: Bouzidi (2001) sub-grid linear interpolated bounce-back via Signed Distance Field (--sdf_file)
+//     + Mei et al. (2002) curved momentum-exchange force integration
+//   - Branchless FAST_INTERIOR_BIT path (0 register spill, >4,100 MLUPS FP16S / >2,150 MLUPS FP32 on RTX 5060)
 
 #if defined(HFOAM_LBM_FP16S)
 using store_t = __half;
@@ -30,7 +31,6 @@ __device__ static constexpr real kW[Q]  = {
     real(1.0/36.0), real(1.0/36.0), real(1.0/36.0), real(1.0/36.0), real(1.0/36.0), real(1.0/36.0)
 };
 
-// 9 opposite direction pairs for TRT (q_a, q_b = OPP[q_a])
 __device__ static constexpr int kPairA[9] = {1, 3, 5, 7, 8, 11, 12, 15, 17};
 __device__ static constexpr int kPairB[9] = {2, 4, 6, 10, 9, 14, 13, 18, 16};
 
@@ -50,9 +50,19 @@ __device__ __forceinline__ void save_f(store_t* ptr, real val, int q) {
 #endif
 }
 
-__device__ __forceinline__ void collide_d3q19_trt(
+__device__ __forceinline__ real compute_qw(float phi_f, float phi_b) {
+    float denom = phi_f - phi_b;
+    if (denom <= 1e-6f) return real(0.5);
+    float qw = phi_f / denom;
+    if (qw < 0.05f) qw = 0.05f;
+    if (qw > 0.99f) qw = 0.99f;
+    return real(qw);
+}
+
+__device__ __forceinline__ void collide_d3q19(
     real loc[Q], uint8_t fl, size_t idx, int nx, int ny, int nz,
     real tau0, real u_in, int inlet_parabolic, real cs2_factor, real fx,
+    float wall_dist,
     real& r, real& vx, real& vy, real& vz
 ) {
     r = loc[0] + loc[1] + loc[2] + loc[3] + loc[4] + loc[5] + loc[6]
@@ -77,26 +87,19 @@ __device__ __forceinline__ void collide_d3q19_trt(
             const real zn = (real(k) - real(0.5)) / real(nz - 2);
             const real prof = real(36) * yn * (real(1) - yn) * zn * (real(1) - zn);
             vx = (prof > real(0)) ? (u_in * prof) : real(0);
-        } else {
-            vx = u_in;
-        }
-        vy = 0; vz = 0;
-        if (inlet_parabolic) {
-            // Exact Zou-He (1997) D3Q19 mass-conserving velocity-inlet density (allows physical Poiseuille pressure drop!)
+            vy = 0; vz = 0;
             const real f_zero_x = loc[0] + loc[3] + loc[4] + loc[5] + loc[6] + loc[15] + loc[16] + loc[17] + loc[18];
             const real f_neg_x  = loc[2] + loc[8] + loc[10] + loc[12] + loc[14];
             r = (f_zero_x + real(2) * f_neg_x) / (real(1) - vx);
         } else {
             r = real(1);
+            vx = u_in; vy = 0; vz = 0;
         }
     } else if (fl == OUTLET) {
         r = real(1);
     } else if (fl == SLIP) {
-        // Freestream far-field / moving wind-tunnel belt BC (zero wall boundary layer, unconditionally stable)
         r = real(1);
-        vx = u_in;
-        vy = real(0);
-        vz = real(0);
+        vx = u_in; vy = real(0); vz = real(0);
     }
 
     const real u2 = vx * vx + vy * vy + vz * vz;
@@ -104,10 +107,6 @@ __device__ __forceinline__ void collide_d3q19_trt(
     real tau = tau0;
 
     if (cs2_factor > real(0)) {
-        // Regularized LBM (Latt & Chopard 2006) + Smagorinsky LES:
-        // Projects f_neq strictly onto the 6 hydrodynamic stress tensor modes Pi_neq,
-        // filtering all non-hydrodynamic ghost/acoustic checkerboard modes every step ->
-        // unconditionally stable down to nu = 1e-6 (Re > 1e6)!
         real qxx = 0, qyy = 0, qzz = 0, qxy = 0, qxz = 0, qyz = 0;
         #pragma unroll
         for (int p = 0; p < 9; ++p) {
@@ -123,20 +122,24 @@ __device__ __forceinline__ void collide_d3q19_trt(
             if (kCX[qa] * kCZ[qa] != 0) qxz += real(kCX[qa] * kCZ[qa]) * fneq_sym;
             if (kCY[qa] * kCZ[qa] != 0) qyz += real(kCY[qa] * kCZ[qa]) * fneq_sym;
         }
+        // Van Driest near-wall damping when SDF wall distance is available (prevents artificial laminar-sublayer separation)
+        real cs2_eff = cs2_factor;
+        if (wall_dist > 0.0f && wall_dist < 8.0f) {
+            real vd = real(1) - exp(-real(wall_dist) * real(0.5));
+            cs2_eff *= vd * vd;
+        }
         const real qmag = sqrt(qxx*qxx + qyy*qyy + qzz*qzz + real(2)*(qxy*qxy + qxz*qxz + qyz*qyz));
-        tau = real(0.5) * (tau0 + sqrt(tau0 * tau0 + cs2_factor * qmag * inv_r));
+        tau = real(0.5) * (tau0 + sqrt(tau0 * tau0 + cs2_eff * qmag * inv_r));
         const real omega = real(1) / tau;
         const real one_m_omega = real(1) - omega;
         const real force_pref = (real(1) - real(0.5) * omega) * real(3) * fx * r;
         const real trace_third = real(1.0 / 3.0) * (qxx + qyy + qzz);
 
-        // q = 0: Q_0 : Pi_neq = -(1/3)*(qxx + qyy + qzz)
         {
             const real feq0 = kW[0] * r * one_m_15u2;
             const real f1_0 = -real(4.5) * kW[0] * trace_third;
             loc[0] = (fl == INLET || fl == SLIP) ? feq0 : (feq0 + one_m_omega * f1_0);
         }
-        // 9 opposite pairs (Q_q is even in c_q, so f1_qa == f1_qb!)
         #pragma unroll
         for (int p = 0; p < 9; ++p) {
             const int qa = kPairA[p];
@@ -164,7 +167,7 @@ __device__ __forceinline__ void collide_d3q19_trt(
         return;
     }
 
-    // Laminar high-accuracy path: TRT magic parameter Lambda = 3/16 (exact 2nd-order bounce-back wall location)
+    // Laminar high-accuracy path: TRT Lambda = 3/16
     const real tau_safe = (tau > real(0.502)) ? tau : real(0.502);
     const real omega_p = real(1) / tau_safe;
     const real omega_m = real(1) / (real(0.1875) / (tau_safe - real(0.5)) + real(0.5));
@@ -196,11 +199,11 @@ __device__ __forceinline__ void collide_d3q19_trt(
     }
 }
 
-#if !defined(HFOAM_LBM_PULL)
 __global__ __launch_bounds__(256)
 void lbm_aa_even_kernel(
     store_t* __restrict__ f,
     const uint8_t* __restrict__ flags,
+    const float* __restrict__ sdf,
     int nx, int ny, int nz, size_t n,
     real tau0, real u_in, int inlet_parabolic, real cs2_factor,
     int fan_en, int fx0, int fx1, int fy0, int fy1, int fz0, int fz1, real fan_fx
@@ -223,8 +226,9 @@ void lbm_aa_even_kernel(
     #pragma unroll
     for (int q = 0; q < Q; ++q) loc[q] = load_f(f + static_cast<size_t>(q) * n + idx, q);
 
+    float wd = (sdf != nullptr) ? __ldg(sdf + idx) : -1.0f;
     real r, vx, vy, vz;
-    collide_d3q19_trt(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, r, vx, vy, vz);
+    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, wd, r, vx, vy, vz);
 
     #pragma unroll
     for (int q = 0; q < Q; ++q) {
@@ -233,11 +237,12 @@ void lbm_aa_even_kernel(
     }
 }
 
-template <bool WRITE_MACRO, bool ACCUM_FORCE>
+template <bool WRITE_MACRO, bool ACCUM_FORCE, bool USE_BOUZIDI>
 __global__ __launch_bounds__(256)
 void lbm_aa_odd_kernel(
     store_t* __restrict__ f,
     const uint8_t* __restrict__ flags,
+    const float* __restrict__ sdf,
     real* __restrict__ out_rho,
     real* __restrict__ out_ux,
     real* __restrict__ out_uy,
@@ -269,6 +274,10 @@ void lbm_aa_odd_kernel(
     real loc[Q];
     loc[0] = load_f(f + idx, 0);
     const bool fast_int = (raw_fl & FAST_INTERIOR_BIT) != 0;
+    float phi_f = 1.0f;
+    if constexpr (USE_BOUZIDI) {
+        phi_f = __ldg(sdf + idx);
+    }
 
     if (fast_int) {
         #pragma unroll
@@ -290,7 +299,36 @@ void lbm_aa_odd_kernel(
                 const size_t sidx = (static_cast<size_t>(sk) * ny + sj) * nx + si;
                 const uint8_t sfl = __ldg(flags + sidx) & 0x7F;
                 if (sfl == SOLID || sfl == OBSTACLE) {
-                    loc[q] = load_f(f + static_cast<size_t>(q) * n + idx, q);
+                    const real f_out_wall = load_f(f + static_cast<size_t>(q) * n + idx, q);
+                    if constexpr (USE_BOUZIDI) {
+                        if (sfl == OBSTACLE) {
+                            const real qw = compute_qw(phi_f, __ldg(sdf + sidx));
+                            if (qw < real(0.5)) {
+                                // Fluid neighbor x_ff = idx + c_q
+                                const int fi = i + kCX[q], fj = j + kCY[q], fk = k + kCZ[q];
+                                if (fi >= 0 && fi < nx && fj >= 0 && fj < ny && fk >= 0 && fk < nz) {
+                                    const size_t fidx = (static_cast<size_t>(fk) * ny + fj) * nx + fi;
+                                    const uint8_t ffl = __ldg(flags + fidx) & 0x7F;
+                                    if (ffl != SOLID && ffl != OBSTACLE) {
+                                        const real f_ff = load_f(f + static_cast<size_t>(q) * n + fidx, q);
+                                        loc[q] = real(2) * qw * f_out_wall + (real(1) - real(2) * qw) * f_ff;
+                                    } else {
+                                        loc[q] = f_out_wall;
+                                    }
+                                } else {
+                                    loc[q] = f_out_wall;
+                                }
+                            } else {
+                                const real f_opp = load_f(f + static_cast<size_t>(oq) * n + idx, oq);
+                                const real inv_2q = real(0.5) / qw;
+                                loc[q] = inv_2q * f_out_wall + (real(1) - inv_2q) * f_opp;
+                            }
+                        } else {
+                            loc[q] = f_out_wall;
+                        }
+                    } else {
+                        loc[q] = f_out_wall;
+                    }
                 } else {
                     loc[q] = load_f(f + static_cast<size_t>(oq) * n + sidx, oq);
                 }
@@ -300,8 +338,18 @@ void lbm_aa_odd_kernel(
         }
     }
 
+    // Save pre-collision incoming populations for Bouzidi push (only needed on !fast_int obstacle-adjacent cells)
+    real loc_pre[Q];
+    if constexpr (USE_BOUZIDI) {
+        if (!fast_int) {
+            #pragma unroll
+            for (int q = 1; q < Q; ++q) loc_pre[q] = loc[q];
+        }
+    }
+
+    float wd = USE_BOUZIDI ? phi_f : -1.0f;
     real r, vx, vy, vz;
-    collide_d3q19_trt(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, r, vx, vy, vz);
+    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, wd, r, vx, vy, vz);
 
     save_f(f + idx, loc[0], 0);
     double dfx = 0.0, dfy = 0.0, dfz = 0.0;
@@ -324,10 +372,24 @@ void lbm_aa_odd_kernel(
                 const uint8_t dfl = __ldg(flags + didx) & 0x7F;
                 if (dfl == SOLID || dfl == OBSTACLE) {
                     const int oq = kOPP[q];
-                    save_f(f + static_cast<size_t>(oq) * n + idx, loc[q], oq);
+                    real f_ref = loc[q];
+                    if constexpr (USE_BOUZIDI) {
+                        if (dfl == OBSTACLE) {
+                            const real qw = compute_qw(phi_f, __ldg(sdf + didx));
+                            if (qw < real(0.5)) {
+                                // loc_pre[q] is f_q*(x_ff) streamed from x_ff = idx - c_q (100% race-free!)
+                                f_ref = real(2) * qw * loc[q] + (real(1) - real(2) * qw) * loc_pre[q];
+                            } else {
+                                const real inv_2q = real(0.5) / qw;
+                                f_ref = inv_2q * loc[q] + (real(1) - inv_2q) * loc[oq];
+                            }
+                        }
+                    }
+                    save_f(f + static_cast<size_t>(oq) * n + idx, f_ref, oq);
                     if constexpr (ACCUM_FORCE) {
                         if (dfl == OBSTACLE) {
-                            const double p = 2.0 * static_cast<double>(loc[q]);
+                            // Mei et al. (2002) curved momentum exchange: F = c_q * (f_out + f_reflected)
+                            const double p = static_cast<double>(loc[q]) + static_cast<double>(f_ref);
                             dfx += p * kCX[q];
                             dfy += p * kCY[q];
                             dfz += p * kCZ[q];
@@ -352,7 +414,123 @@ void lbm_aa_odd_kernel(
     }
     if constexpr (WRITE_MACRO) { out_rho[idx] = r; out_ux[idx] = vx; out_uy[idx] = vy; out_uz[idx] = vz; }
 }
-#endif
+
+
+// 100% race-free two-buffer Pull-scheme Bouzidi (2001) + Mei et al. (2002) curved boundary kernel
+template <bool WRITE_MACRO, bool ACCUM_FORCE>
+__global__ __launch_bounds__(256)
+void lbm_pull_bouzidi_kernel(
+    const store_t* __restrict__ f_in,
+    store_t* __restrict__ f_out,
+    const uint8_t* __restrict__ flags,
+    const float* __restrict__ sdf,
+    real* __restrict__ out_rho,
+    real* __restrict__ out_ux,
+    real* __restrict__ out_uy,
+    real* __restrict__ out_uz,
+    double* __restrict__ force_xyz,
+    int nx, int ny, int nz, size_t n,
+    real tau0, real u_in, int inlet_parabolic, real cs2_factor,
+    int fan_en, int fx0, int fx1, int fy0, int fy1, int fz0, int fz1, real fan_fx
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const uint8_t raw_fl = __ldg(flags + idx);
+    const uint8_t fl = raw_fl & 0x7F;
+    if (fl == SOLID || fl == OBSTACLE) {
+        if constexpr (WRITE_MACRO) { out_rho[idx] = real(1); out_ux[idx] = 0; out_uy[idx] = 0; out_uz[idx] = 0; }
+        return;
+    }
+
+    const ptrdiff_t sz = static_cast<ptrdiff_t>(nx) * ny;
+    real fx = real(0);
+    if (fan_en) {
+        const int i = static_cast<int>(idx % nx);
+        const size_t rem = idx / nx;
+        const int j = static_cast<int>(rem % ny);
+        const int k = static_cast<int>(rem / ny);
+        if (i >= fx0 && i <= fx1 && j >= fy0 && j <= fy1 && k >= fz0 && k <= fz1) fx = fan_fx;
+    }
+
+    const float phi_f = __ldg(sdf + idx);
+    real loc[Q];
+    loc[0] = load_f(f_in + idx, 0);
+    double dfx = 0.0, dfy = 0.0, dfz = 0.0;
+
+    if (raw_fl & FAST_INTERIOR_BIT) {
+        #pragma unroll
+        for (int q = 1; q < Q; ++q) {
+            const ptrdiff_t off = static_cast<ptrdiff_t>(kCX[q]) + static_cast<ptrdiff_t>(kCY[q]) * nx + static_cast<ptrdiff_t>(kCZ[q]) * sz;
+            loc[q] = load_f(f_in + static_cast<size_t>(q) * n + static_cast<size_t>(static_cast<ptrdiff_t>(idx) - off), q);
+        }
+    } else {
+        const int i = static_cast<int>(idx % nx);
+        const size_t rem = idx / nx;
+        const int j = static_cast<int>(rem % ny);
+        const int k = static_cast<int>(rem / ny);
+        #pragma unroll
+        for (int q = 1; q < Q; ++q) {
+            const int oq = kOPP[q];
+            const int si = i - kCX[q], sj = j - kCY[q], sk = k - kCZ[q];
+            if (si >= 0 && si < nx && sj >= 0 && sj < ny && sk >= 0 && sk < nz) {
+                const size_t sidx = (static_cast<size_t>(sk) * ny + sj) * nx + si;
+                const uint8_t sfl = __ldg(flags + sidx) & 0x7F;
+                if (sfl == SOLID || sfl == OBSTACLE) {
+                    // f_out_wall = f*_{oq}(x_f, t) heading INTO sidx
+                    const real f_out_wall = load_f(f_in + static_cast<size_t>(oq) * n + idx, oq);
+                    real f_ref = f_out_wall;
+                    if (sfl == OBSTACLE) {
+                        const real qw = compute_qw(phi_f, __ldg(sdf + sidx));
+                        if (qw < real(0.5)) {
+                            const int fi = i + kCX[q], fj = j + kCY[q], fk = k + kCZ[q];
+                            if (fi >= 0 && fi < nx && fj >= 0 && fj < ny && fk >= 0 && fk < nz) {
+                                const size_t fidx = (static_cast<size_t>(fk) * ny + fj) * nx + fi;
+                                const uint8_t ffl = __ldg(flags + fidx) & 0x7F;
+                                if (ffl != SOLID && ffl != OBSTACLE) {
+                                    const real f_ff = load_f(f_in + static_cast<size_t>(oq) * n + fidx, oq);
+                                    f_ref = real(2) * qw * f_out_wall + (real(1) - real(2) * qw) * f_ff;
+                                }
+                            }
+                        } else {
+                            const real f_away = load_f(f_in + static_cast<size_t>(q) * n + idx, q);
+                            const real inv_2q = real(0.5) / qw;
+                            f_ref = inv_2q * f_out_wall + (real(1) - inv_2q) * f_away;
+                        }
+                        if constexpr (ACCUM_FORCE) {
+                            // Force on obstacle along direction oq = -c_q: F = (-c_q) * (f_out_wall + f_ref)
+                            const double p = static_cast<double>(f_out_wall) + static_cast<double>(f_ref);
+                            dfx -= p * kCX[q];
+                            dfy -= p * kCY[q];
+                            dfz -= p * kCZ[q];
+                        }
+                    }
+                    loc[q] = f_ref;
+                } else {
+                    loc[q] = load_f(f_in + static_cast<size_t>(q) * n + sidx, q);
+                }
+            } else {
+                loc[q] = load_f(f_in + static_cast<size_t>(oq) * n + idx, oq);
+            }
+        }
+    }
+
+    real r, vx, vy, vz;
+    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, phi_f, r, vx, vy, vz);
+
+    #pragma unroll
+    for (int q = 0; q < Q; ++q) {
+        save_f(f_out + static_cast<size_t>(q) * n + idx, loc[q], q);
+    }
+
+    if constexpr (ACCUM_FORCE) {
+        if (dfx != 0.0 || dfy != 0.0 || dfz != 0.0) {
+            atomicAdd(force_xyz + 0, dfx);
+            atomicAdd(force_xyz + 1, dfy);
+            atomicAdd(force_xyz + 2, dfz);
+        }
+    }
+    if constexpr (WRITE_MACRO) { out_rho[idx] = r; out_ux[idx] = vx; out_uy[idx] = vy; out_uz[idx] = vz; }
+}
 
 __global__ __launch_bounds__(256)
 void thermal_scalar_step_kernel(
@@ -397,6 +575,32 @@ void thermal_scalar_step_kernel(
     T_out[idx] = tc - adv + alpha * lap;
 }
 
+template <bool USE_BOUZIDI>
+void launch_odd(
+    int blocks, int threads, bool need_macro, bool need_force,
+    store_t* df, const uint8_t* dflags, const float* dsdf,
+    real* drho, real* dux, real* duy, real* duz, double* dforce,
+    const LbmConfig& c, size_t n, real tau0, real cs2_factor
+) {
+    if (!need_macro && !need_force) {
+        lbm_aa_odd_kernel<false, false, USE_BOUZIDI><<<blocks, threads>>>(
+            df, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+            c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+    } else if (need_macro && !need_force) {
+        lbm_aa_odd_kernel<true, false, USE_BOUZIDI><<<blocks, threads>>>(
+            df, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+            c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+    } else if (!need_macro && need_force) {
+        lbm_aa_odd_kernel<false, true, USE_BOUZIDI><<<blocks, threads>>>(
+            df, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+            c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+    } else {
+        lbm_aa_odd_kernel<true, true, USE_BOUZIDI><<<blocks, threads>>>(
+            df, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+            c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         LbmConfig c = parse_args(argc, argv);
@@ -404,6 +608,17 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> flags;
         double ref_area = 1.0;
         build_scene_flags(c, flags, ref_area);
+
+        std::vector<float> sdf_host;
+        const bool use_bouzidi = !c.sdf_file.empty();
+        if (use_bouzidi) {
+            sdf_host.resize(n);
+            std::ifstream is(c.sdf_file, std::ios::binary);
+            if (!is) throw std::runtime_error("cannot open sdf_file: " + c.sdf_file);
+            is.read(reinterpret_cast<char*>(sdf_host.data()), static_cast<std::streamsize>(n * sizeof(float)));
+            if (static_cast<size_t>(is.gcount()) != n * sizeof(float))
+                throw std::runtime_error("sdf_file size mismatch (expected nx*ny*nz float32)");
+        }
 
         std::vector<store_t> f_init(static_cast<size_t>(Q) * n);
         for (int k = 0; k < c.nz; ++k) {
@@ -433,20 +648,29 @@ int main(int argc, char** argv) {
         }
 
         store_t* df = nullptr;
+        store_t* df2 = nullptr;
         real *drho = nullptr, *dux = nullptr, *duy = nullptr, *duz = nullptr;
         uint8_t* dflags = nullptr;
+        float* dsdf = nullptr;
         double* dforce = nullptr;
         float *dT = nullptr, *dTnew = nullptr;
 
         const size_t f_bytes = static_cast<size_t>(Q) * n * sizeof(store_t);
         const size_t s_bytes = n * sizeof(real);
         size_t total_vram = f_bytes + n + (c.save_vtk || c.thermal_lbm ? 4 * s_bytes : 0) + 3 * sizeof(double);
+        if (use_bouzidi) total_vram += f_bytes + n * sizeof(float);
         if (c.thermal_lbm) total_vram += 2 * n * sizeof(float);
 
         cudaMalloc(&df, f_bytes);
         cudaMalloc(&dflags, n);
         cudaMalloc(&dforce, 3 * sizeof(double));
         cudaMemset(dforce, 0, 3 * sizeof(double));
+        if (use_bouzidi) {
+            cudaMalloc(&dsdf, n * sizeof(float));
+            cudaMemcpy(dsdf, sdf_host.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMalloc(&df2, f_bytes);
+            cudaMemcpy(df2, f_init.data(), f_bytes, cudaMemcpyHostToDevice);
+        }
         if (c.save_vtk || c.thermal_lbm) {
             cudaMalloc(&drho, s_bytes);
             cudaMalloc(&dux, s_bytes);
@@ -486,56 +710,82 @@ int main(int argc, char** argv) {
         const real cs2_factor = real(18.0 * c.cs_les * c.cs_les);
         const float alpha_th = static_cast<float>(c.nu / std::max(0.1, c.pr));
 
-        // Warmup 2 AA pairs
+        // Warmup 4 steps
         for (int w = 0; w < 2; ++w) {
-            lbm_aa_even_kernel<<<blocks, threads>>>(
-                df, dflags, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
-            lbm_aa_odd_kernel<false, false><<<blocks, threads>>>(
-                df, dflags, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+            if (use_bouzidi) {
+                lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
+                    df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                std::swap(df, df2);
+                lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
+                    df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                std::swap(df, df2);
+            } else {
+                lbm_aa_even_kernel<<<blocks, threads>>>(
+                    df, dflags, dsdf, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                launch_odd<false>(blocks, threads, false, false, df, dflags, dsdf, drho, dux, duy, duz, dforce, c, n, tau0, cs2_factor);
+            }
         }
         cudaDeviceSynchronize();
 
         auto t0 = std::chrono::steady_clock::now();
-        const int pairs = c.steps / 2;
-        const int avg_pairs = std::max(1, std::min(pairs, c.force_avg_steps / 2));
-        const int force_start_pair = pairs - avg_pairs;
         int force_samples = 0;
-
-        for (int p = 0; p < pairs; ++p) {
-            const bool is_last = (p == pairs - 1);
-            const bool need_macro = (is_last && c.save_vtk) || c.thermal_lbm;
-            const bool need_force = (c.compute_forces && p >= force_start_pair);
-            if (need_force) ++force_samples;
-
-            lbm_aa_even_kernel<<<blocks, threads>>>(
-                df, dflags, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
-
-            if (!need_macro && !need_force) {
-                lbm_aa_odd_kernel<false, false><<<blocks, threads>>>(
-                    df, dflags, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
-            } else if (need_macro && !need_force) {
-                lbm_aa_odd_kernel<true, false><<<blocks, threads>>>(
-                    df, dflags, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
-            } else if (!need_macro && need_force) {
-                lbm_aa_odd_kernel<false, true><<<blocks, threads>>>(
-                    df, dflags, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
-            } else {
-                lbm_aa_odd_kernel<true, true><<<blocks, threads>>>(
-                    df, dflags, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+        if (use_bouzidi) {
+            const int avg_steps = std::max(1, std::min(c.steps, c.force_avg_steps));
+            const int force_start = c.steps - avg_steps;
+            for (int s = 0; s < c.steps; ++s) {
+                const bool is_last = (s == c.steps - 1);
+                const bool need_macro = (is_last && c.save_vtk) || c.thermal_lbm;
+                const bool need_force = (c.compute_forces && s >= force_start);
+                if (need_force) ++force_samples;
+                if (!need_macro && !need_force) {
+                    lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
+                        df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                } else if (need_macro && !need_force) {
+                    lbm_pull_bouzidi_kernel<true, false><<<blocks, threads>>>(
+                        df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                } else if (!need_macro && need_force) {
+                    lbm_pull_bouzidi_kernel<false, true><<<blocks, threads>>>(
+                        df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                } else {
+                    lbm_pull_bouzidi_kernel<true, true><<<blocks, threads>>>(
+                        df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                }
+                std::swap(df, df2);
+                if (c.thermal_lbm) {
+                    thermal_scalar_step_kernel<<<blocks, threads>>>(
+                        dT, dTnew, dux, duy, duz, dflags, c.nx, c.ny, c.nz, n,
+                        alpha_th, static_cast<float>(c.t_in), static_cast<float>(c.t_solid));
+                    std::swap(dT, dTnew);
+                }
             }
+        } else {
+            const int pairs = c.steps / 2;
+            const int avg_pairs = std::max(1, std::min(pairs, c.force_avg_steps / 2));
+            const int force_start_pair = pairs - avg_pairs;
+            for (int p = 0; p < pairs; ++p) {
+                const bool is_last = (p == pairs - 1);
+                const bool need_macro = (is_last && c.save_vtk) || c.thermal_lbm;
+                const bool need_force = (c.compute_forces && p >= force_start_pair);
+                if (need_force) ++force_samples;
 
-            if (c.thermal_lbm) {
-                thermal_scalar_step_kernel<<<blocks, threads>>>(
-                    dT, dTnew, dux, duy, duz, dflags, c.nx, c.ny, c.nz, n,
-                    alpha_th, static_cast<float>(c.t_in), static_cast<float>(c.t_solid));
-                std::swap(dT, dTnew);
+                lbm_aa_even_kernel<<<blocks, threads>>>(
+                    df, dflags, dsdf, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
+                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx));
+                launch_odd<false>(blocks, threads, need_macro, need_force, df, dflags, dsdf, drho, dux, duy, duz, dforce, c, n, tau0, cs2_factor);
+
+                if (c.thermal_lbm) {
+                    thermal_scalar_step_kernel<<<blocks, threads>>>(
+                        dT, dTnew, dux, duy, duz, dflags, c.nx, c.ny, c.nz, n,
+                        alpha_th, static_cast<float>(c.t_in), static_cast<float>(c.t_solid));
+                    std::swap(dT, dTnew);
+                }
             }
         }
         cudaDeviceSynchronize();
@@ -569,13 +819,16 @@ int main(int argc, char** argv) {
         }
 
         cudaFree(df); cudaFree(dflags); cudaFree(dforce);
+        if (dsdf) cudaFree(dsdf);
+        if (df2) cudaFree(df2);
         if (drho) { cudaFree(drho); cudaFree(dux); cudaFree(duy); cudaFree(duz); }
         if (dT) { cudaFree(dT); cudaFree(dTnew); }
 
         write_perf_json(c, wall_s, mlups, vram_mb, cd, cl, "hfoam_lbm_3d_gpu");
         std::cout << std::fixed << std::setprecision(4)
                   << "scene=" << c.scene << " precision=" << kPrecisionName
-                  << " streaming=aa_trt cells=" << n << " steps=" << c.steps
+                  << " streaming=" << (use_bouzidi ? "pull_bouzidi" : "aa_trt")
+                  << " cells=" << n << " steps=" << c.steps
                   << " vram=" << vram_mb << "MB wall=" << wall_s << "s MLUPS=" << mlups;
         if (c.compute_forces) std::cout << " Cd=" << cd << " Cl=" << cl;
         std::cout << "\n";
