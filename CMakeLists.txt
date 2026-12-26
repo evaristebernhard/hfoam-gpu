@@ -63,6 +63,8 @@ if(HFOAM_BUILD_INCOMPRESSIBLE)
 
   add_executable(hfoam_lbm_3d_gpu solvers/incompressible/main_lbm_3d_gpu.cu)
     target_compile_definitions(hfoam_lbm_3d_gpu PRIVATE HFOAM_LBM_FP16S)
+    add_executable(hfoam_lbm_3d_gpu_fp32 solvers/incompressible/main_lbm_3d_gpu.cu)
+    target_compile_definitions(hfoam_lbm_3d_gpu_fp32 PRIVATE HFOAM_LBM_FP32)
   target_include_directories(hfoam_lbm_3d_gpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/solvers/incompressible")
   target_compile_options(hfoam_lbm_3d_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
 

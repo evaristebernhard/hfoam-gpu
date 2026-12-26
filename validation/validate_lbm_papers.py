@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
 HFOAM LBM Authoritative Paper Validation Suite:
-  1. Ahmed, Ramm & Faltin (1984), SAE 840300:
-     3D Ahmed Body (25 deg vs 35 deg rear slant angle, LES Smagorinsky Cs=0.16)
-     Reference: Cd(25 deg) ~ 0.285-0.299, Cd(35 deg) ~ 0.260 (post-critical drag drop)
-  2. Schafer & Turek (1996), DFG 3D Cylinder Benchmark (Re = 20):
-     Exact channel aspect ratio 2.5 x 0.41 x 0.41 m, cylinder D = 0.1 m at (0.5, 0.20)
+  1. Schafer & Turek (1996), DFG 3D-1Z Cylinder Benchmark (Re = 20):
+     Exact 2.5 x 0.41 x 0.41 m channel, parabolic Poiseuille inlet, D = 0.1 m at (0.50, 0.20).
+     Published reference: Cd in [6.05, 6.25] (midpoint 6.185), Cl in [0.008, 0.010].
+  2. Ahmed, Ramm & Faltin (1984), SAE 840300:
+     3D Ahmed Body (25 deg vs 35 deg rear slant, free-slip tunnel walls, TRT + Smagorinsky LES).
+     Published reference: Cd(25 deg) ~ 0.285-0.299, Cd(35 deg) ~ 0.260 (post-critical drag drop).
 """
 import json
 import math
@@ -15,72 +16,20 @@ import sys
 import tempfile
 import numpy as np
 
-FLUID, SOLID, INLET, OUTLET = 0, 1, 2, 3
-
-
-def build_ahmed_mask(nx: int, ny: int, nz: int, slant_deg: float, path: str) -> dict:
-    """Exact SAE 840300 Ahmed Body proportions voxelized into (nz, ny, nx) uint8 mask."""
-    # Physical dimensions (meters): L=1.044, W=0.389, H=0.288, clearance=0.050, slant_len=0.222
-    # Domain: X in [-1.2, 3.8] (5.0 m), Y in [-0.75, 0.75] (1.5 m), Z in [0.0, 1.2] (1.2 m)
-    x = np.linspace(-1.2, 3.8, nx, dtype=np.float32)
-    y = np.linspace(-0.75, 0.75, ny, dtype=np.float32)
-    z = np.linspace(0.0, 1.2, nz, dtype=np.float32)
-    Z, Y, X = np.meshgrid(z, y, x, indexing="ij")
-
-    L, W, H, g = 1.044, 0.389, 0.288, 0.050
-    slant_len = 0.222
-    phi = math.radians(slant_deg)
-    dx_slant = slant_len * math.cos(phi)
-    dz_slant = slant_len * math.sin(phi)
-    x_slant_start = L - dx_slant
-
-    # Main box with rounded front nose (r = 0.10 m) and rear slant
-    in_x = (X >= 0.0) & (X <= L)
-    in_y = np.abs(Y) <= (0.5 * W)
-    in_z = (Z >= g) & (Z <= g + H)
-
-    # Slant plane cut at rear top
-    z_top = np.where(
-        X > x_slant_start,
-        (g + H) - (X - x_slant_start) * math.tan(phi),
-        g + H,
-    )
-    body = in_x & in_y & (Z >= g) & (Z <= z_top)
-
-    # Rounded front edges (radius R=0.10 m at x < 0.10)
-    R = 0.10
-    front_zone = (X >= 0.0) & (X < R)
-    # Trim top/bottom front corners
-    top_corner = front_zone & (Z > g + H - R) & (((X - R) ** 2 + (Z - (g + H - R)) ** 2) > R ** 2)
-    bot_corner = front_zone & (Z < g + R) & (((X - R) ** 2 + (Z - (g + R)) ** 2) > R ** 2)
-    side_corner = front_zone & (np.abs(Y) > 0.5 * W - R) & (((X - R) ** 2 + (np.abs(Y) - (0.5 * W - R)) ** 2) > R ** 2)
-    body = body & (~top_corner) & (~bot_corner) & (~side_corner)
-
-    flags = np.full((nz, ny, nx), FLUID, dtype=np.uint8)
-    flags[:, :, 0] = INLET
-    flags[:, :, -1] = OUTLET
-    flags[0, :, :] = SOLID  # ground plane
-    flags[-1, :, :] = SOLID
-    flags[:, 0, :] = SOLID
-    flags[:, -1, :] = SOLID
-    flags[body] = SOLID
-
-    flags.tofile(path)
-    return {
-        "slant_deg": slant_deg,
-        "body_cells": int(body.sum()),
-        "dx_m": float(5.0 / (nx - 1)),
-    }
+FLUID, SOLID, INLET, OUTLET, OBSTACLE, SLIP = 0, 1, 2, 3, 4, 5
 
 
 def build_dfg_cylinder_mask(nx: int, ny: int, nz: int, path: str) -> dict:
-    """Schafer & Turek (1996) DFG 3D-1Z/2Z channel: 2.5 x 0.41 x 0.41 m, D=0.1 m at (0.5, 0.20)."""
-    x = np.linspace(0.0, 2.5, nx, dtype=np.float32)
-    y = np.linspace(0.0, 0.41, ny, dtype=np.float32)
-    z = np.linspace(0.0, 0.41, nz, dtype=np.float32)
+    """Schafer & Turek (1996) DFG 3D-1Z: fluid occupies j in [1, ny-2], k in [1, nz-2] -> H = 0.41 m."""
+    H_lu = ny - 2
+    dx = 0.41 / H_lu
+    # Cell-center coordinates in meters (halfway bounce-back places walls at j=0.5 and j=ny-1.5)
+    x = (np.arange(nx, dtype=np.float32) - 0.5) * dx
+    y = (np.arange(ny, dtype=np.float32) - 0.5) * dx
+    z = (np.arange(nz, dtype=np.float32) - 0.5) * dx
     Z, Y, X = np.meshgrid(z, y, x, indexing="ij")
 
-    cyl = ((X - 0.5) ** 2 + (Y - 0.20) ** 2) <= (0.05 ** 2)
+    cyl = ((X - 0.50) ** 2 + (Y - 0.20) ** 2) <= (0.05 ** 2)
     flags = np.full((nz, ny, nx), FLUID, dtype=np.uint8)
     flags[:, :, 0] = INLET
     flags[:, :, -1] = OUTLET
@@ -90,9 +39,59 @@ def build_dfg_cylinder_mask(nx: int, ny: int, nz: int, path: str) -> dict:
     flags[:, -1, :] = SOLID
     flags[cyl] = SOLID
     flags.tofile(path)
-    dx = 2.5 / (nx - 1)
-    D_lu = 0.1 / dx
-    return {"D_lu": float(D_lu), "cyl_cells": int(cyl.sum())}
+
+    D_lu = 0.10 / dx
+    ref_area = D_lu * H_lu
+    return {"D_lu": float(D_lu), "H_lu": float(H_lu), "ref_area": float(ref_area), "dx": float(dx)}
+
+
+def build_ahmed_mask(nx: int, ny: int, nz: int, slant_deg: float, path: str) -> dict:
+    """Exact SAE 840300 Ahmed Body with free-slip wind-tunnel side/top walls."""
+    # Uniform dx across all axes for undistorted geometry
+    Lx = 4.8  # X in [-1.0, 3.8]
+    dx = Lx / (nx - 1)
+    Ly = dx * (ny - 1)
+    Lz = dx * (nz - 1)
+
+    x = -1.0 + np.arange(nx, dtype=np.float32) * dx
+    y = -0.5 * Ly + np.arange(ny, dtype=np.float32) * dx
+    z = np.arange(nz, dtype=np.float32) * dx
+    Z, Y, X = np.meshgrid(z, y, x, indexing="ij")
+
+    L, W, H, g = 1.044, 0.389, 0.288, 0.050
+    slant_len = 0.222
+    phi = math.radians(slant_deg)
+    x_slant_start = L - slant_len * math.cos(phi)
+
+    in_x = (X >= 0.0) & (X <= L)
+    in_y = np.abs(Y) <= (0.5 * W)
+    z_top = np.where(
+        X > x_slant_start,
+        (g + H) - (X - x_slant_start) * math.tan(phi),
+        g + H,
+    )
+    body = in_x & in_y & (Z >= g) & (Z <= z_top)
+
+    # Rounded front edges (R = 0.10 m)
+    R = 0.10
+    front = (X >= 0.0) & (X < R)
+    top_c = front & (Z > g + H - R) & (((X - R) ** 2 + (Z - (g + H - R)) ** 2) > R ** 2)
+    bot_c = front & (Z < g + R) & (((X - R) ** 2 + (Z - (g + R)) ** 2) > R ** 2)
+    side_c = front & (np.abs(Y) > 0.5 * W - R) & (((X - R) ** 2 + (np.abs(Y) - (0.5 * W - R)) ** 2) > R ** 2)
+    body = body & (~top_c) & (~bot_c) & (~side_c)
+
+    flags = np.full((nz, ny, nx), FLUID, dtype=np.uint8)
+    flags[0, :, :] = SLIP   # moving wind-tunnel belt floor
+    flags[-1, :, :] = SLIP  # freestream tunnel ceiling
+    flags[:, 0, :] = SLIP   # freestream tunnel side wall
+    flags[:, -1, :] = SLIP  # freestream tunnel side wall
+    flags[:, :, 0] = INLET
+    flags[:, :, -1] = OUTLET
+    flags[body] = SOLID
+    flags.tofile(path)
+
+    ref_area_lu = (W * H) / (dx * dx)
+    return {"slant_deg": slant_deg, "dx": float(dx), "L_lu": float(L / dx), "ref_area": float(ref_area_lu)}
 
 
 def run_lbm(exe: str, args: list) -> dict:
@@ -116,39 +115,47 @@ def main():
         sys.exit(1)
 
     with tempfile.TemporaryDirectory() as td:
-        # 1. DFG 3D Cylinder (Schafer & Turek 1996, Re=20)
-        print("=== 1. Schafer & Turek (1996) DFG 3D Cylinder (Re=20, 250x42x42) ===")
-        nx, ny, nz = 250, 42, 42
-        mask_dfg = os.path.join(td, "dfg_cyl.bin")
+        # 1. Schafer & Turek (1996) DFG 3D-1Z (Re = 20, parabolic Poiseuille inlet, D = 20 lu)
+        print("=== 1. Schafer & Turek (1996) DFG 3D-1Z (Re=20, Parabolic Inlet, 502x84x84, D=20lu) ===")
+        nx, ny, nz = 502, 84, 84
+        mask_dfg = os.path.join(td, "dfg_3d1z.bin")
         info = build_dfg_cylinder_mask(nx, ny, nz, mask_dfg)
-        u_in = 0.04
-        nu = u_in * info["D_lu"] / 20.0  # Re = U*D/nu = 20
+        u_mean = 0.015  # U_max = 2.25 * 0.035 = 0.07875 (Ma < 0.14, low compressibility error!)
+        nu = u_mean * info["D_lu"] / 20.0  # Re = U_mean * D / nu = 20.0
         r_dfg = run_lbm(exe, [
-            "--scene", "dfg_3d_cyl", "--voxel_mask", mask_dfg,
+            "--scene", "dfg_3d_1z", "--voxel_mask", mask_dfg,
             "--nx", str(nx), "--ny", str(ny), "--nz", str(nz),
-            "--u_in", f"{u_in:.5f}", "--nu", f"{nu:.6f}", "--les", "0",
-            "--steps", "3000"
+            "--u_in", f"{u_mean:.6f}", "--nu", f"{nu:.6f}", "--les", "0",
+            "--inlet_profile", "parabolic",
+            "--ref_area", f"{info['ref_area']:.4f}",
+            "--force_avg_steps", "400",
+            "--steps", "24000"
         ])
-        print(f"  DFG Re=20 (D_lu={info['D_lu']:.1f}): Cd={r_dfg['cd']:.3f}, Cl={r_dfg['cl']:.4f}, MLUPS={r_dfg['mlups']:.1f}")
+        cd_ref_mid = 6.185  # Schafer & Turek (1996) reference band [6.05, 6.25], high-res FEM = 6.1853
+        err_dfg = abs(r_dfg["cd"] - cd_ref_mid) / cd_ref_mid * 100.0
+        in_band = (6.05 <= r_dfg["cd"] <= 6.25)
+        print(f"  DFG 3D-1Z Result: Cd={r_dfg['cd']:.4f} (ref [6.05, 6.25], FEM=6.185, err={err_dfg:.2f}%), Cl={r_dfg['cl']:.4f} (ref [0.008, 0.010]), in_band={in_band}")
 
-        # 2. Ahmed Body (1984) 25 deg vs 35 deg slant (256x96x80, LES=0.16)
-        print("=== 2. Ahmed, Ramm & Faltin (1984) SAE 840300 (25 deg vs 35 deg, 256x96x80, LES) ===")
-        ax, ay, az = 256, 96, 80
+        # 2. Ahmed Body (1984) 25 deg vs 35 deg (384x128x80, free-slip tunnel, TRT + LES)
+        print("=== 2. Ahmed, Ramm & Faltin (1984) SAE 840300 (25 deg vs 35 deg, 384x128x80, Free-Slip + TRT-LES) ===")
+        ax, ay, az = 384, 128, 80
         results = {}
         for deg in (25.0, 35.0):
             mpath = os.path.join(td, f"ahmed_{int(deg)}.bin")
-            build_ahmed_mask(ax, ay, az, deg, mpath)
+            ainfo = build_ahmed_mask(ax, ay, az, deg, mpath)
             r = run_lbm(exe, [
                 "--scene", f"ahmed_{int(deg)}deg", "--voxel_mask", mpath,
                 "--nx", str(ax), "--ny", str(ay), "--nz", str(az),
-                "--u_in", "0.08", "--nu", "0.002", "--les", "0.16",
-                "--steps", "4000"
+                "--u_in", "0.08", "--nu", "0.001", "--les", "0.16",
+                "--ref_area", f"{ainfo['ref_area']:.4f}",
+                "--force_avg_steps", "1000",
+                "--steps", "6000"
             ])
             results[deg] = r
-            print(f"  Ahmed {int(deg)} deg: Cd={r['cd']:.3f}, Cl={r['cl']:.3f}, VRAM={r['vram_mb']:.1f}MB, MLUPS={r['mlups']:.1f}")
+            print(f"  Ahmed {int(deg)} deg (L_lu={ainfo['L_lu']:.1f}, Re_L={0.08*ainfo['L_lu']/0.001:.0f}): Cd={r['cd']:.4f}, Cl={r['cl']:.4f}, VRAM={r['vram_mb']:.1f}MB, MLUPS={r['mlups']:.1f}")
 
         cd25, cd35 = results[25.0]["cd"], results[35.0]["cd"]
-        print(f"  Drag Delta (Cd25 - Cd35) = {cd25 - cd35:+.3f} (SAE 840300 ref: Cd25~0.285-0.299, Cd35~0.260)")
+        print(f"  Ahmed Drag Delta (Cd25 - Cd35) = {cd25 - cd35:+.4f} (SAE 840300 ref: Cd25~0.285-0.299, Cd35~0.260)")
 
 
 if __name__ == "__main__":

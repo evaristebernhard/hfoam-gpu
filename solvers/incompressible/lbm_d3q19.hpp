@@ -51,7 +51,8 @@ enum CellFlag : uint8_t {
     SOLID = 1,
     INLET = 2,
     OUTLET = 3,
-    OBSTACLE = 4 // Solid obstacle whose hydrodynamic drag/lift (Cd, Cl) is integrated
+    OBSTACLE = 4, // Solid obstacle whose hydrodynamic drag/lift (Cd, Cl) is integrated
+    SLIP = 5      // Free-slip wind-tunnel wall
 };
 
 struct LbmConfig {
@@ -76,6 +77,9 @@ struct LbmConfig {
     std::string perf_json;
     int save_vtk = 1;
     int compute_forces = 0;
+    int inlet_parabolic = 0;
+    int force_avg_steps = 200;
+    double ref_area_override = 0.0;
 };
 
 inline void parse_box6(const std::string& s, int& x0, int& x1, int& y0, int& y1, int& z0, int& z1) {
@@ -112,6 +116,9 @@ inline LbmConfig parse_args(int argc, char** argv) {
         else if (k == "--t_in") c.t_in = std::stod(need(i));
         else if (k == "--t_solid") c.t_solid = std::stod(need(i));
         else if (k == "--forces") c.compute_forces = std::stoi(need(i));
+        else if (k == "--inlet_profile") c.inlet_parabolic = (need(i) == "parabolic") ? 1 : 0;
+        else if (k == "--force_avg_steps") c.force_avg_steps = std::stoi(need(i));
+        else if (k == "--ref_area") c.ref_area_override = std::stod(need(i));
         else if (k == "--out") c.out_prefix = need(i);
         else if (k == "--perf_json") c.perf_json = need(i);
         else if (k == "--save_vtk") c.save_vtk = std::stoi(need(i));
@@ -156,7 +163,7 @@ inline void build_scene_flags(const LbmConfig& c, std::vector<uint8_t>& flags, d
                 }
         size_t area = 0;
         for (uint8_t v : proj) area += v;
-        ref_area = std::max(1.0, static_cast<double>(area));
+        ref_area = (c.ref_area_override > 0.0) ? c.ref_area_override : std::max(1.0, static_cast<double>(area));
         return;
     }
 
@@ -189,6 +196,7 @@ inline void build_scene_flags(const LbmConfig& c, std::vector<uint8_t>& flags, d
     if (c.scene == "cylinder") ref_area = 2.0 * rad * (c.nz - 2);
     else if (c.scene == "sphere") ref_area = 3.141592653589793 * rad * rad;
     else ref_area = static_cast<double>(c.ny * c.nz) * 0.25;
+    if (c.ref_area_override > 0.0) ref_area = c.ref_area_override;
 }
 
 inline void write_vtk(
