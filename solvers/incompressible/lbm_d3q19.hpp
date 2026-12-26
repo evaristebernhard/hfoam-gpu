@@ -65,6 +65,7 @@ struct LbmConfig {
     std::string voxel_mask;
     std::string sdf_file;
     int wall_model = 0;
+    int cumulant = 0;
     // Fan P-Q momentum source box in lattice indices
     int fan_enabled = 0;
     int fan_x0 = 0, fan_x1 = 0, fan_y0 = 0, fan_y1 = 0, fan_z0 = 0, fan_z1 = 0;
@@ -110,6 +111,7 @@ inline LbmConfig parse_args(int argc, char** argv) {
         else if (k == "--voxel_mask") c.voxel_mask = need(i);
         else if (k == "--sdf_file") c.sdf_file = need(i);
         else if (k == "--wall_model") c.wall_model = std::stoi(need(i));
+        else if (k == "--cumulant") c.cumulant = std::stoi(need(i));
         else if (k == "--fan_box") {
             parse_box6(need(i), c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1);
             c.fan_enabled = 1;

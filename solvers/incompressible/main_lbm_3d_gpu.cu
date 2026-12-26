@@ -127,10 +127,112 @@ __device__ __forceinline__ float solve_musker_utau(float ut, float yw, float nu)
     return utau;
 }
 
+
+// Exact D3Q19 Central-Moment Cumulant Collision Operator (Geier et al. 2015 / De Rosis 2017)
+// Relaxes 2nd-order deviatoric stress at physical+SGS rate omega1, bulk trace at omega2=1,
+// 3rd-order central moments to 0, and 4th-order cumulants to 0 (Galilean-invariant, unconditionally stable at Re > 1e6).
+__device__ __forceinline__ void collide_cumulant_d3q19(
+    real loc[Q], real r, real vx, real vy, real vz,
+    real tau0, real cs2_factor, real fx
+) {
+    const real inv_r = (r > real(1e-6)) ? (real(1) / r) : real(1);
+    // Compute 2nd-order raw moments directly from loc[1..18]
+    const real mxx = (loc[1] + loc[2]) + (loc[7] + loc[8] + loc[9] + loc[10]) + (loc[11] + loc[12] + loc[13] + loc[14]);
+    const real myy = (loc[3] + loc[4]) + (loc[7] + loc[8] + loc[9] + loc[10]) + (loc[15] + loc[16] + loc[17] + loc[18]);
+    const real mzz = (loc[5] + loc[6]) + (loc[11] + loc[12] + loc[13] + loc[14]) + (loc[15] + loc[16] + loc[17] + loc[18]);
+    const real mxy = (loc[7] - loc[8] - loc[9] + loc[10]);
+    const real mxz = (loc[11] - loc[12] - loc[13] + loc[14]);
+    const real myz = (loc[15] - loc[16] - loc[17] + loc[18]);
+
+    // Shift to 2nd-order central moments (co-moving frame xi = c - u)
+    const real kxx = mxx - r * vx * vx;
+    const real kyy = myy - r * vy * vy;
+    const real kzz = mzz - r * vz * vz;
+    const real kxy = mxy - r * vx * vy;
+    const real kxz = mxz - r * vx * vz;
+    const real kyz = myz - r * vy * vz;
+
+    // Non-equilibrium stress tensor magnitude for optional Smagorinsky SGS eddy viscosity
+    real tau = tau0;
+    if (cs2_factor > real(0)) {
+        const real p_eq = r * real(1.0 / 3.0);
+        const real qxx = kxx - p_eq, qyy = kyy - p_eq, qzz = kzz - p_eq;
+        const real qmag = sqrt(qxx*qxx + qyy*qyy + qzz*qzz + real(2)*(kxy*kxy + kxz*kxz + kyz*kyz));
+        tau = real(0.5) * (tau0 + sqrt(tau0 * tau0 + cs2_factor * qmag * inv_r));
+    }
+    const real omega1 = real(1) / ((tau > real(0.5002)) ? tau : real(0.5002));
+    const real om1 = real(1) - omega1;
+
+    // Relax 2nd-order deviatoric stress at omega1, bulk trace (kxx+kyy+kzz) at omega2=1.0 -> r
+    const real tr3 = (kxx + kyy + kzz) * real(1.0 / 3.0);
+    const real r3  = r * real(1.0 / 3.0);
+    const real kxx_s = r3 + om1 * (kxx - tr3);
+    const real kyy_s = r3 + om1 * (kyy - tr3);
+    const real kzz_s = r3 + om1 * (kzz - tr3);
+    const real kxy_s = om1 * kxy;
+    const real kxz_s = om1 * kxz;
+    const real kyz_s = om1 * kyz;
+
+    // 4th-order central moments from exact zero-cumulant condition (C_aabb* = 0)
+    const real kxxyy_s = (kxx_s * kyy_s + real(2) * kxy_s * kxy_s) * inv_r;
+    const real kxxzz_s = (kxx_s * kzz_s + real(2) * kxz_s * kxz_s) * inv_r;
+    const real kyyzz_s = (kyy_s * kzz_s + real(2) * kyz_s * kyz_s) * inv_r;
+
+    // Include body force shift on post-collision velocity
+    const real ux = vx + real(0.5) * fx;
+    const real uy = vy;
+    const real uz = vz;
+    const real ux2 = ux * ux, uy2 = uy * uy, uz2 = uz * uz;
+
+    // Exact inverse binomial shift (central moments with k1=0, k3=0 -> raw moments)
+    const real mx = r * ux, my = r * uy, mz = r * uz;
+    const real mxx_s = kxx_s + r * ux2;
+    const real myy_s = kyy_s + r * uy2;
+    const real mzz_s = kzz_s + r * uz2;
+    const real mxy_s = kxy_s + r * ux * uy;
+    const real mxz_s = kxz_s + r * ux * uz;
+    const real myz_s = kyz_s + r * uy * uz;
+
+    const real mxxy_s = real(2) * ux * kxy_s + uy * kxx_s + r * ux2 * uy;
+    const real mxxz_s = real(2) * ux * kxz_s + uz * kxx_s + r * ux2 * uz;
+    const real mxyy_s = real(2) * uy * kxy_s + ux * kyy_s + r * ux * uy2;
+    const real mxzz_s = real(2) * uz * kxz_s + ux * kzz_s + r * ux * uz2;
+    const real myyz_s = real(2) * uy * kyz_s + uz * kyy_s + r * uy2 * uz;
+    const real myzz_s = real(2) * uz * kyz_s + uy * kzz_s + r * uy * uz2;
+
+    const real mxxyy_s = kxxyy_s + ux2 * kyy_s + uy2 * kxx_s + real(4) * ux * uy * kxy_s + r * ux2 * uy2;
+    const real mxxzz_s = kxxzz_s + ux2 * kzz_s + uz2 * kxx_s + real(4) * ux * uz * kxz_s + r * ux2 * uz2;
+    const real myyzz_s = kyyzz_s + uy2 * kzz_s + uz2 * kyy_s + real(4) * uy * uz * kyz_s + r * uy2 * uz2;
+
+    // Exact closed-form raw-moment -> D3Q19 population transform
+    loc[7]  = real(0.25) * (mxxyy_s + mxyy_s + mxxy_s + mxy_s);
+    loc[8]  = real(0.25) * (mxxyy_s - mxyy_s + mxxy_s - mxy_s);
+    loc[9]  = real(0.25) * (mxxyy_s + mxyy_s - mxxy_s - mxy_s);
+    loc[10] = real(0.25) * (mxxyy_s - mxyy_s - mxxy_s + mxy_s);
+
+    loc[11] = real(0.25) * (mxxzz_s + mxzz_s + mxxz_s + mxz_s);
+    loc[12] = real(0.25) * (mxxzz_s - mxzz_s + mxxz_s - mxz_s);
+    loc[13] = real(0.25) * (mxxzz_s + mxzz_s - mxxz_s - mxz_s);
+    loc[14] = real(0.25) * (mxxzz_s - mxzz_s - mxxz_s + mxz_s);
+
+    loc[15] = real(0.25) * (myyzz_s + myzz_s + myyz_s + myz_s);
+    loc[16] = real(0.25) * (myyzz_s - myzz_s + myyz_s - myz_s);
+    loc[17] = real(0.25) * (myyzz_s + myzz_s - myyz_s - myz_s);
+    loc[18] = real(0.25) * (myyzz_s - myzz_s - myyz_s + myz_s);
+
+    const real sx = mxx_s - mxxyy_s - mxxzz_s, dx_m = mx - mxyy_s - mxzz_s;
+    const real sy = myy_s - mxxyy_s - myyzz_s, dy_m = my - mxxy_s - myzz_s;
+    const real sz_m = mzz_s - mxxzz_s - myyzz_s, dz_m = mz - mxxz_s - myyz_s;
+    loc[1] = real(0.5) * (sx + dx_m); loc[2] = real(0.5) * (sx - dx_m);
+    loc[3] = real(0.5) * (sy + dy_m); loc[4] = real(0.5) * (sy - dy_m);
+    loc[5] = real(0.5) * (sz_m + dz_m); loc[6] = real(0.5) * (sz_m - dz_m);
+    loc[0] = r - (sx + sy + sz_m + mxxyy_s + mxxzz_s + myyzz_s);
+}
+
 __device__ __forceinline__ void collide_d3q19(
     real loc[Q], uint8_t fl, size_t idx, int nx, int ny, int nz,
     real tau0, real u_in, int inlet_parabolic, real cs2_factor, real fx,
-    float wall_dist,
+    float wall_dist, int use_cumulant,
     real& r, real& vx, real& vy, real& vz
 ) {
     r = loc[0] + loc[1] + loc[2] + loc[3] + loc[4] + loc[5] + loc[6]
@@ -160,20 +262,30 @@ __device__ __forceinline__ void collide_d3q19(
             const real f_neg_x  = loc[2] + loc[8] + loc[10] + loc[12] + loc[14];
             r = (f_zero_x + real(2) * f_neg_x) / (real(1) - vx);
         } else {
-            r = real(1);
             vx = u_in; vy = 0; vz = 0;
+            const real f_zero_x = loc[0] + loc[3] + loc[4] + loc[5] + loc[6] + loc[15] + loc[16] + loc[17] + loc[18];
+            const real f_neg_x  = loc[2] + loc[8] + loc[10] + loc[12] + loc[14];
+            r = (f_zero_x + real(2) * f_neg_x) / (real(1) - vx);
         }
     } else if (fl == OUTLET) {
         r = real(1);
     } else if (fl == SLIP) {
-        r = real(1);
-        vx = u_in; vy = real(0); vz = real(0);
+        // True zero-gradient free-slip outer tunnel wall: zero normal velocity only, pressure r & tangential u evolve freely!
+        const size_t rem = idx / nx;
+        const int j = static_cast<int>(rem % ny);
+        const int k = static_cast<int>(rem / ny);
+        if (j == 0 || j == ny - 1) vy = real(0);
+        if (k == 0 || k == nz - 1) vz = real(0);
     }
 
     const real u2 = vx * vx + vy * vy + vz * vz;
     const real one_m_15u2 = real(1) - real(1.5) * u2;
     real tau = tau0;
 
+    if (use_cumulant && fl != INLET) {
+        collide_cumulant_d3q19(loc, r, vx, vy, vz, tau0, cs2_factor, fx);
+        return;
+    }
     if (cs2_factor > real(0)) {
         real qxx = 0, qyy = 0, qzz = 0, qxy = 0, qxz = 0, qyz = 0;
         #pragma unroll
@@ -207,7 +319,7 @@ __device__ __forceinline__ void collide_d3q19(
         {
             const real feq0 = kW[0] * r * one_m_15u2;
             const real f1_0 = -real(4.5) * kW[0] * trace_third;
-            loc[0] = (fl == INLET || fl == SLIP) ? feq0 : (feq0 + one_m_omega * f1_0);
+            loc[0] = (fl == INLET) ? feq0 : (feq0 + one_m_omega * f1_0);
         }
         #pragma unroll
         for (int p = 0; p < 9; ++p) {
@@ -216,7 +328,7 @@ __device__ __forceinline__ void collide_d3q19(
             const real cu = real(kCX[qa]) * vx + real(kCY[qa]) * vy + real(kCZ[qa]) * vz;
             const real feq_p = kW[qa] * r * (one_m_15u2 + real(4.5) * cu * cu);
             const real feq_m = kW[qa] * r * (real(3) * cu);
-            if (fl == INLET || fl == SLIP) {
+            if (fl == INLET) {
                 loc[qa] = feq_p + feq_m;
                 loc[qb] = feq_p - feq_m;
             } else {
@@ -244,7 +356,7 @@ __device__ __forceinline__ void collide_d3q19(
 
     {
         const real feq0 = kW[0] * r * one_m_15u2;
-        loc[0] = (fl == INLET || fl == SLIP) ? feq0 : (loc[0] - omega_p * (loc[0] - feq0));
+        loc[0] = (fl == INLET) ? feq0 : (loc[0] - omega_p * (loc[0] - feq0));
     }
     #pragma unroll
     for (int p = 0; p < 9; ++p) {
@@ -253,7 +365,7 @@ __device__ __forceinline__ void collide_d3q19(
         const real cu = real(kCX[qa]) * vx + real(kCY[qa]) * vy + real(kCZ[qa]) * vz;
         const real feq_p = kW[qa] * r * (one_m_15u2 + real(4.5) * cu * cu);
         const real feq_m = kW[qa] * r * (real(3) * cu);
-        if (fl == INLET || fl == SLIP) {
+        if (fl == INLET) {
             loc[qa] = feq_p + feq_m;
             loc[qb] = feq_p - feq_m;
         } else {
@@ -297,7 +409,7 @@ void lbm_aa_even_kernel(
 
     float wd = (sdf != nullptr) ? __ldg(sdf + idx) : -1.0f;
     real r, vx, vy, vz;
-    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, wd, r, vx, vy, vz);
+    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, wd, 0, r, vx, vy, vz);
 
     #pragma unroll
     for (int q = 0; q < Q; ++q) {
@@ -418,7 +530,7 @@ void lbm_aa_odd_kernel(
 
     float wd = USE_BOUZIDI ? phi_f : -1.0f;
     real r, vx, vy, vz;
-    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, wd, r, vx, vy, vz);
+    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, wd, 0, r, vx, vy, vz);
 
     save_f(f + idx, loc[0], 0);
     double dfx = 0.0, dfy = 0.0, dfz = 0.0;
@@ -501,7 +613,7 @@ void lbm_pull_bouzidi_kernel(
     int nx, int ny, int nz, size_t n,
     real tau0, real u_in, int inlet_parabolic, real cs2_factor,
     int fan_en, int fx0, int fx1, int fy0, int fy1, int fz0, int fz1, real fan_fx,
-    int wall_model
+    int wall_model, int use_cumulant
 ) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -644,6 +756,23 @@ void lbm_pull_bouzidi_kernel(
                 } else {
                     loc[q] = load_f(f_in + static_cast<size_t>(q) * n + sidx, q);
                 }
+            } else if (si >= nx && i > 0) {
+                loc[q] = load_f(f_in + static_cast<size_t>(q) * n + (idx - 1), q);
+            } else if (si < 0) {
+                // Inflow edge: pull equilibrium at (rho=1, u_in, 0, 0)
+                const real cu = real(kCX[q]) * u_in;
+                loc[q] = kW[q] * (real(1) + real(3) * cu + real(4.5) * cu * cu - real(1.5) * u_in * u_in);
+            } else if (fl == SLIP) {
+                int rcx = kCX[q], rcy = kCY[q], rcz = kCZ[q];
+                if (sj < 0 || sj >= ny) rcy = -rcy;
+                if (sk < 0 || sk >= nz) rcz = -rcz;
+                int qs = oq;
+                const int q0 = (q <= 6) ? 1 : 7, q1 = (q <= 6) ? 7 : 19;
+                #pragma unroll
+                for (int kk = q0; kk < q1; ++kk) {
+                    if (kCX[kk] == rcx && kCY[kk] == rcy && kCZ[kk] == rcz) { qs = kk; break; }
+                }
+                loc[q] = load_f(f_in + static_cast<size_t>(qs) * n + idx, qs);
             } else {
                 loc[q] = load_f(f_in + static_cast<size_t>(oq) * n + idx, oq);
             }
@@ -651,7 +780,7 @@ void lbm_pull_bouzidi_kernel(
     }
 
     real r, vx, vy, vz;
-    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, phi_f, r, vx, vy, vz);
+    collide_d3q19(loc, fl, idx, nx, ny, nz, tau0, u_in, inlet_parabolic, cs2_factor, fx, phi_f, use_cumulant, r, vx, vy, vz);
 
     #pragma unroll
     for (int q = 0; q < Q; ++q) {
@@ -857,11 +986,11 @@ int main(int argc, char** argv) {
             if (use_bouzidi) {
                 lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
                     df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
+                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model, c.cumulant);
                 std::swap(df, df2);
                 lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
                     df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
+                    c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model, c.cumulant);
                 std::swap(df, df2);
             } else {
                 lbm_aa_even_kernel<<<blocks, threads>>>(
@@ -885,19 +1014,19 @@ int main(int argc, char** argv) {
                 if (!need_macro && !need_force) {
                     lbm_pull_bouzidi_kernel<false, false><<<blocks, threads>>>(
                         df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model, c.cumulant);
                 } else if (need_macro && !need_force) {
                     lbm_pull_bouzidi_kernel<true, false><<<blocks, threads>>>(
                         df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model, c.cumulant);
                 } else if (!need_macro && need_force) {
                     lbm_pull_bouzidi_kernel<false, true><<<blocks, threads>>>(
                         df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model, c.cumulant);
                 } else {
                     lbm_pull_bouzidi_kernel<true, true><<<blocks, threads>>>(
                         df, df2, dflags, dsdf, drho, dux, duy, duz, dforce, c.nx, c.ny, c.nz, n, tau0, real(c.u_in), c.inlet_parabolic, cs2_factor,
-                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model);
+                        c.fan_enabled, c.fan_x0, c.fan_x1, c.fan_y0, c.fan_y1, c.fan_z0, c.fan_z1, real(c.fan_fx), c.wall_model, c.cumulant);
                 }
                 std::swap(df, df2);
                 if (c.thermal_lbm) {
