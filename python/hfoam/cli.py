@@ -40,6 +40,8 @@ def main(argv=None) -> int:
         ("sweep", "Run batch parametric sweep & pressure-drop curves"),
         ("viz", "PyVista/VTK scientific visualization & multi-design compare"),
         ("bench", "Single-GPU benchmark suite & MCUPS report"),
+        ("optimize", "Automated SciPy multi-parameter design optimization"),
+        ("voxelize", "Voxelize client STL into 3D LBM uint8 solid mask"),
     ]:
         p = sub.add_parser(name, help=help_text, add_help=False)
         p.add_argument("rest", nargs=argparse.REMAINDER)
@@ -57,6 +59,8 @@ def main(argv=None) -> int:
         "sweep": "hfoam_sweep",
         "viz": "hfoam_viz",
         "bench": "hfoam_bench",
+        "optimize": "optimize",
+        "voxelize": "stl_voxelize",
     }
     mod_name = dispatch[args.command]
     mod = __import__(f"{__package__}.{mod_name}", fromlist=["main"])

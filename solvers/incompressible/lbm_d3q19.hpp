@@ -53,6 +53,7 @@ struct LbmConfig {
     double nu = 0.01;          // Lattice kinematic viscosity (tau = 3*nu + 0.5)
     double cs_les = 0.16;      // Smagorinsky constant (0 disables LES)
     std::string scene = "cylinder"; // cylinder | sphere | fins | channel
+    std::string voxel_mask;         // Optional binary uint8 mask (nx*ny*nz) from stl_voxelize.py
     std::string out_prefix = "lbm_out";
     std::string perf_json;
     int save_vtk = 1;
@@ -74,6 +75,7 @@ inline LbmConfig parse_args(int argc, char** argv) {
         else if (k == "--nu") c.nu = std::stod(need(i));
         else if (k == "--les") c.cs_les = std::stod(need(i));
         else if (k == "--scene") c.scene = need(i);
+        else if (k == "--voxel_mask") c.voxel_mask = need(i);
         else if (k == "--out") c.out_prefix = need(i);
         else if (k == "--perf_json") c.perf_json = need(i);
         else if (k == "--save_vtk") c.save_vtk = std::stoi(need(i));
@@ -94,6 +96,14 @@ inline LbmConfig parse_args(int argc, char** argv) {
 inline void build_scene_flags(const LbmConfig& c, std::vector<uint8_t>& flags) {
     const size_t n = static_cast<size_t>(c.nx) * c.ny * c.nz;
     flags.assign(n, FLUID);
+    if (!c.voxel_mask.empty()) {
+        std::ifstream is(c.voxel_mask, std::ios::binary);
+        if (!is) throw std::runtime_error("cannot open voxel_mask: " + c.voxel_mask);
+        is.read(reinterpret_cast<char*>(flags.data()), static_cast<std::streamsize>(n));
+        if (static_cast<size_t>(is.gcount()) != n)
+            throw std::runtime_error("voxel_mask size mismatch (expected nx*ny*nz bytes)");
+        return;
+    }
     const double cx = 0.25 * c.nx, cy = 0.5 * c.ny, cz = 0.5 * c.nz;
     const double rad = 0.14 * std::min(c.ny, c.nz);
 
