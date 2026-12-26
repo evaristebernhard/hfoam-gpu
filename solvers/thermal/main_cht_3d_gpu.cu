@@ -228,29 +228,53 @@ void lbm_pull_trt_kernel(
 // Exact harmonic-mean face conductivity k_harm = 2*k_i*k_nb/(k_i+k_nb) across
 // all solid-solid, fluid-fluid, and solid-fluid interfaces + upwind advection.
 // ---------------------------------------------------------------------------
+// GPU Operator Optimization: Precomputed 7-Point Normalized Patankar FVM Stencil
+// + 3D Shared-Memory Halo-Tiled Mixed-Precision (FP32 Warmup -> FP64 Exact Polish) RB-SOR
+// Eliminates 7 FP64 divisions, 6 velocity lookups, and all inner-loop branches per cell/sweep.
+constexpr int TBX = 16, TBY = 4, TBZ = 4;
+
+struct alignas(16) Stencil64 { double x, y, z, w; };
+__device__ __forceinline__ float4 load_s4(const float4* ptr) { return __ldg(ptr); }
+__device__ __forceinline__ Stencil64 load_s4(const Stencil64* ptr) {
+    const double2* p2 = reinterpret_cast<const double2*>(ptr);
+    double2 a = __ldg(p2);
+    double2 b = __ldg(p2 + 1);
+    return {a.x, a.y, b.x, b.y};
+}
+
 __global__ __launch_bounds__(256)
-void cht_energy_rb_sor_kernel(
-    double* __restrict__ T,
+void cht_build_stencil_kernel(
     const uint8_t* __restrict__ flags,
     const double* __restrict__ k_field,
     const double* __restrict__ q_vol,
     const float* __restrict__ ux_lu,
     const float* __restrict__ uy_lu,
     const float* __restrict__ uz_lu,
+    Stencil64* __restrict__ w64_a,
+    Stencil64* __restrict__ w64_b,
+    float4* __restrict__ w32_a,
+    float4* __restrict__ w32_b,
     int nx, int ny, int nz,
-    double dx, double u_scale, double rho_cp_air, double t_in,
-    int periodic_y, double omega, int color
+    double dx, double u_scale, double rho_cp_air,
+    int periodic_y, double omega_sor
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int j = blockIdx.y * blockDim.y + threadIdx.y;
-    int k = blockIdx.z * blockDim.z + threadIdx.z;
-    if (i >= nx || j >= ny || k >= nz) return;
-    if (((i + j + k) & 1) != color) return;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t n = static_cast<size_t>(nx) * ny * nz;
+    if (idx >= n) return;
 
-    size_t idx = (static_cast<size_t>(k) * ny + j) * nx + i;
-    uint8_t fl = flags[idx];
-    if (fl == SOLID_ADIABATIC) return;
-    if (fl == INLET) { T[idx] = t_in; return; }
+    const uint8_t fl = flags[idx];
+    if (fl == SOLID_ADIABATIC || fl == INLET) {
+        w64_a[idx] = Stencil64{0.0, 0.0, 0.0, 0.0};
+        w64_b[idx] = Stencil64{0.0, 0.0, 0.0, 0.0};
+        w32_a[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        w32_b[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    const int i = static_cast<int>(idx % nx);
+    const size_t rem = idx / nx;
+    const int j = static_cast<int>(rem % ny);
+    const int k = static_cast<int>(rem / ny);
 
     const bool is_fluid = (fl == FLUID || fl == OUTLET);
     const double kc = k_field[idx];
@@ -259,55 +283,116 @@ void cht_energy_rb_sor_kernel(
     const double v_c = is_fluid ? static_cast<double>(uy_lu[idx]) * u_scale : 0.0;
     const double w_c = is_fluid ? static_cast<double>(uz_lu[idx]) * u_scale : 0.0;
 
-    double a_p = 0.0;
-    double rhs = q_vol[idx] * dx * dx2; // [W]
-
-    auto add_face = [&](int ni, int nj, int nk, int dir_sign, double vel_c, int axis) {
+    auto face_coeff = [&](int di, int dj, int dk, int dir_sign, double vel_c, int axis) -> double {
+        int ni = i + di, nj = j + dj, nk = k + dk;
         if (periodic_y && axis == 1) nj = (nj + ny) % ny;
-        if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || nk < 0 || nk >= nz) {
-            // Domain outer boundary:
-            // At outlet (i == nx-1, dir_sign == +1, axis == 0): zero diffusive flux, outward advective flux
-            // Zero-gradient outflow (dT/dx = 0) at outlet face
-            return;
-        }
-        size_t nidx = (static_cast<size_t>(nk) * ny + nj) * nx + ni;
-        uint8_t nfl = flags[nidx];
-        if (nfl == SOLID_ADIABATIC) return; // Adiabatic wall
-
-        double kn = k_field[nidx];
-        double k_harm = (kc + kn > 1e-12) ? (2.0 * kc * kn / (kc + kn)) : 0.0;
-        double g_diff = k_harm * dx; // k_harm * dx^2 / dx = k_harm * dx [W/K]
-
-        // Advection only across fluid-fluid / fluid-inlet / fluid-outlet faces
-        double adv_in = 0.0;
+        if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || nk < 0 || nk >= nz) return 0.0;
+        const size_t nidx = (static_cast<size_t>(nk) * ny + nj) * nx + ni;
+        const uint8_t nfl = flags[nidx];
+        if (nfl == SOLID_ADIABATIC) return 0.0;
+        const double kn = k_field[nidx];
+        const double k_harm = (kc + kn > 1e-12) ? (2.0 * kc * kn / (kc + kn)) : 0.0;
+        double a_nb = k_harm * dx;
         if (is_fluid && (nfl == FLUID || nfl == INLET || nfl == OUTLET)) {
             double vel_n = (axis == 0) ? static_cast<double>(ux_lu[nidx]) * u_scale
                          : (axis == 1) ? static_cast<double>(uy_lu[nidx]) * u_scale
                                        : static_cast<double>(uz_lu[nidx]) * u_scale;
-            double vf = 0.5 * (vel_c + vel_n) * dir_sign; // outward normal velocity at face
-            if (vf < 0.0) adv_in = rho_cp_air * (-vf) * dx2;
+            double vf = 0.5 * (vel_c + vel_n) * dir_sign;
+            if (vf < 0.0) a_nb += rho_cp_air * (-vf) * dx2;
         }
-
-        double T_nb = (nfl == INLET) ? t_in : T[nidx];
-        // Patankar (1980) mass-balanced upwind form: a_nb = g_diff + adv_in, a_p = sum(a_nb)
-        // Guarantees discrete maximum principle and eliminates div(u)!=0 outlet amplification!
-        double a_nb = g_diff + adv_in;
-        a_p += a_nb;
-        rhs += a_nb * T_nb;
+        return a_nb;
     };
 
-    add_face(i - 1, j, k, -1, u_c, 0);
-    add_face(i + 1, j, k, +1, u_c, 0);
-    add_face(i, j - 1, k, -1, v_c, 1);
-    add_face(i, j + 1, k, +1, v_c, 1);
-    add_face(i, j, k - 1, -1, w_c, 2);
-    add_face(i, j, k + 1, +1, w_c, 2);
+    const double axm = face_coeff(-1, 0, 0, -1, u_c, 0);
+    const double axp = face_coeff(+1, 0, 0, +1, u_c, 0);
+    const double aym = face_coeff(0, -1, 0, -1, v_c, 1);
+    const double ayp = face_coeff(0, +1, 0, +1, v_c, 1);
+    const double azm = face_coeff(0, 0, -1, -1, w_c, 2);
+    const double azp = face_coeff(0, 0, +1, +1, w_c, 2);
+    const double a_p = axm + axp + aym + ayp + azm + azp;
 
     if (a_p > 1e-18) {
-        double T_new = rhs / a_p;
-        double w_loc = is_fluid ? 1.0 : omega;
-        T[idx] = T[idx] + w_loc * (T_new - T[idx]);
+        const double inv_ap = 1.0 / a_p;
+        const double wxm = axm * inv_ap, wxp = axp * inv_ap;
+        const double wym = aym * inv_ap, wyp = ayp * inv_ap;
+        const double wzm = azm * inv_ap, wzp = azp * inv_ap;
+        const double rhs = (q_vol[idx] * dx * dx2) * inv_ap;
+        const double wloc = is_fluid ? 1.0 : omega_sor;
+        w64_a[idx] = Stencil64{wxm, wxp, wym, wyp};
+        w64_b[idx] = Stencil64{wzm, wzp, rhs, wloc};
+        w32_a[idx] = make_float4(static_cast<float>(wxm), static_cast<float>(wxp),
+                                 static_cast<float>(wym), static_cast<float>(wyp));
+        w32_b[idx] = make_float4(static_cast<float>(wzm), static_cast<float>(wzp),
+                                 static_cast<float>(rhs), static_cast<float>(wloc));
+    } else {
+        w64_a[idx] = Stencil64{0.0, 0.0, 0.0, 0.0};
+        w64_b[idx] = Stencil64{0.0, 0.0, 0.0, 0.0};
+        w32_a[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        w32_b[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
+}
+
+template <typename Real, typename Vec4>
+__global__ __launch_bounds__(256)
+void cht_sor_precomp_tiled_kernel(
+    Real* __restrict__ theta,
+    const Vec4* __restrict__ wa,
+    const Vec4* __restrict__ wb,
+    int nx, int ny, int nz,
+    int periodic_y, int color
+) {
+    __shared__ Real sT[TBZ + 2][TBY + 2][TBX + 2];
+
+    const int tx = threadIdx.x, ty = threadIdx.y, tz = threadIdx.z;
+    const int i = blockIdx.x * TBX + tx;
+    const int j = blockIdx.y * TBY + ty;
+    const int k = blockIdx.z * TBZ + tz;
+    const int sx = tx + 1, sy = ty + 1, sz = tz + 1;
+
+    auto load_t = [&](int gi, int gj, int gk) -> Real {
+        if (periodic_y) gj = (gj + ny) % ny;
+        if (gi < 0 || gi >= nx || gj < 0 || gj >= ny || gk < 0 || gk >= nz) return Real(0);
+        return theta[(static_cast<size_t>(gk) * ny + gj) * nx + gi];
+    };
+
+    sT[sz][sy][sx] = load_t(i, j, k);
+    if (tx == 0)        sT[sz][sy][0]       = load_t(i - 1, j, k);
+    if (tx == TBX - 1)  sT[sz][sy][TBX + 1] = load_t(i + 1, j, k);
+    if (ty == 0)        sT[sz][0][sx]       = load_t(i, j - 1, k);
+    if (ty == TBY - 1)  sT[sz][TBY + 1][sx] = load_t(i, j + 1, k);
+    if (tz == 0)        sT[0][sy][sx]       = load_t(i, j, k - 1);
+    if (tz == TBZ - 1)  sT[TBZ + 1][sy][sx] = load_t(i, j, k + 1);
+    __syncthreads();
+
+    if (i >= nx || j >= ny || k >= nz) return;
+    if (((i + j + k) & 1) != color) return;
+
+    const size_t idx = (static_cast<size_t>(k) * ny + j) * nx + i;
+    const Vec4 vb = load_s4(wb + idx);
+    if (vb.w == Real(0)) return;
+    const Vec4 va = load_s4(wa + idx);
+
+    const Real t_new = vb.z
+                     + va.x * sT[sz][sy][sx - 1]
+                     + va.y * sT[sz][sy][sx + 1]
+                     + va.z * sT[sz][sy - 1][sx]
+                     + va.w * sT[sz][sy + 1][sx]
+                     + vb.x * sT[sz - 1][sy][sx]
+                     + vb.y * sT[sz + 1][sy][sx];
+    const Real tc = sT[sz][sy][sx];
+    theta[idx] = tc + vb.w * (t_new - tc);
+}
+
+__global__ __launch_bounds__(256)
+void promote_theta_f32_to_f64_kernel(const float* __restrict__ src, double* __restrict__ dst, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] = static_cast<double>(src[idx]);
+}
+
+__global__ __launch_bounds__(256)
+void add_tin_kernel(double* __restrict__ T, double t_in, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) T[idx] += t_in;
 }
 
 void write_cht_vtk(const std::string& path, int nx, int ny, int nz, double dx,
@@ -493,19 +578,78 @@ int main(int argc, char** argv) {
         double t_lbm = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
         // --- Stage 2: GPU Conjugate Energy Equation (Zero-Copy Shared VRAM) ---
+        // Precompute static 7-point FVM stencil once -> FP32 mixed-precision warmup (80%) -> FP64 exact polish (20%)
         auto t_cht0 = std::chrono::steady_clock::now();
-        dim3 b3(16, 4, 4);
-        dim3 g3((c.nx + b3.x - 1) / b3.x, (c.ny + b3.y - 1) / b3.y, (c.nz + b3.z - 1) / b3.z);
+        Stencil64 *dw64_a = nullptr, *dw64_b = nullptr;
+        float4 *dw32_a = nullptr, *dw32_b = nullptr;
+        float *dT_f = nullptr;
+        cudaMalloc(&dw64_a, n * sizeof(Stencil64));
+        cudaMalloc(&dw64_b, n * sizeof(Stencil64));
+        cudaMalloc(&dw32_a, n * sizeof(float4));
+        cudaMalloc(&dw32_b, n * sizeof(float4));
+        cudaMalloc(&dT_f, n * sizeof(float));
+        cudaMemset(dT_f, 0, n * sizeof(float));
+        cudaMemset(dT, 0, n * sizeof(double));
+
         double rho_cp = c.rho_air * c.cp_air;
-        for (int it = 0; it < c.cht_iters; ++it) {
-            cht_energy_rb_sor_kernel<<<g3, b3>>>(
-                dT, dflags, dk, dq, dux, duy, duz,
-                c.nx, c.ny, c.nz, c.dx, u_scale, rho_cp, c.t_in, periodic_y, c.omega_sor, 0);
-            cht_energy_rb_sor_kernel<<<g3, b3>>>(
-                dT, dflags, dk, dq, dux, duy, duz,
-                c.nx, c.ny, c.nz, c.dx, u_scale, rho_cp, c.t_in, periodic_y, c.omega_sor, 1);
+        cht_build_stencil_kernel<<<blocks, threads>>>(
+            dflags, dk, dq, dux, duy, duz, dw64_a, dw64_b, dw32_a, dw32_b,
+            c.nx, c.ny, c.nz, c.dx, u_scale, rho_cp, periodic_y, c.omega_sor);
+
+        dim3 b3(TBX, TBY, TBZ);
+        dim3 g3((c.nx + b3.x - 1) / b3.x, (c.ny + b3.y - 1) / b3.y, (c.nz + b3.z - 1) / b3.z);
+        cudaStream_t stream;
+        cudaStreamCreate(&stream);
+
+        const int fp32_iters = (c.cht_iters * 4) / 5;
+        const int fp64_iters = c.cht_iters - fp32_iters;
+        const int batch = 200;
+
+        // Stage 2A: FP32 Tiled Precomputed RB-SOR (CUDA Graph)
+        if (fp32_iters > 0) {
+            cudaGraph_t g32; cudaGraphExec_t ge32;
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+            for (int b = 0; b < batch; ++b) {
+                cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 1);
+            }
+            cudaStreamEndCapture(stream, &g32);
+            cudaGraphInstantiate(&ge32, g32, nullptr, nullptr, 0);
+            for (int g = 0; g < fp32_iters / batch; ++g) cudaGraphLaunch(ge32, stream);
+            for (int rem = 0; rem < (fp32_iters % batch); ++rem) {
+                cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 1);
+            }
+            promote_theta_f32_to_f64_kernel<<<blocks, threads, 0, stream>>>(dT_f, dT, n);
+            cudaStreamSynchronize(stream);
+            cudaGraphExecDestroy(ge32);
+            cudaGraphDestroy(g32);
         }
-        cudaDeviceSynchronize();
+
+        // Stage 2B: FP64 Exact Defect-Correction Polish (CUDA Graph)
+        if (fp64_iters > 0) {
+            cudaGraph_t g64; cudaGraphExec_t ge64;
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+            for (int b = 0; b < batch; ++b) {
+                cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 1);
+            }
+            cudaStreamEndCapture(stream, &g64);
+            cudaGraphInstantiate(&ge64, g64, nullptr, nullptr, 0);
+            for (int g = 0; g < fp64_iters / batch; ++g) cudaGraphLaunch(ge64, stream);
+            for (int rem = 0; rem < (fp64_iters % batch); ++rem) {
+                cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 1);
+            }
+            cudaStreamSynchronize(stream);
+            cudaGraphExecDestroy(ge64);
+            cudaGraphDestroy(g64);
+        }
+
+        add_tin_kernel<<<blocks, threads, 0, stream>>>(dT, c.t_in, n);
+        cudaStreamSynchronize(stream);
+        cudaStreamDestroy(stream);
+        cudaFree(dw64_a); cudaFree(dw64_b); cudaFree(dw32_a); cudaFree(dw32_b); cudaFree(dT_f);
         double t_cht = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cht0).count();
 
         // Copy final fields back for quantitative verification
