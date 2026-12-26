@@ -241,7 +241,8 @@ __global__ void select_dt_kernel(Control* c) {
 }
 
 // 按单元汇总已乘面积的面通量，以双精度累加后执行 RK2 更新。
-__global__ void gather_3d_kernel(Control* c, bool stage) {
+template <bool Sst>
+__global__ void __launch_bounds__(256) gather_3d_kernel(Control* c, bool stage) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     const Step& d = c->current();
     if (c->p.done || i >= d.n)
@@ -275,7 +276,7 @@ __global__ void gather_3d_kernel(Control* c, bool stage) {
         result.u[j] = stage ? 0.5 * (d.base.u[i].u[j] + u) : u;
     }
     Pair kw = src.kw[i];
-    if (d.sst) {
+    if constexpr (Sst) {
         kw.k += dt * d.tr[i].sk - scale * sum[NVAR3D];
         kw.w += dt * d.tr[i].sw - scale * sum[NVAR3D + 1];
         if (stage) {
@@ -467,11 +468,15 @@ struct Runner {
             properties_3d_kernel<<<cells, block, 0, stream>>>(device, stage);
             if (!stage)
                 select_dt_kernel<<<1, block, 0, stream>>>(device);
-            if (a.faces.values)
-                face_flux_3d_kernel<true><<<faces, block, 0, stream>>>(device, stage);
-            else
-                face_flux_3d_kernel<false><<<faces, block, 0, stream>>>(device, stage);
-            gather_3d_kernel<<<cells, block, 0, stream>>>(device, stage);
+            if (a.faces.values) {
+                if (a.sst) face_flux_3d_kernel<true, true><<<faces, block, 0, stream>>>(device, stage);
+                else face_flux_3d_kernel<true, false><<<faces, block, 0, stream>>>(device, stage);
+            } else {
+                if (a.sst) face_flux_3d_kernel<false, true><<<faces, block, 0, stream>>>(device, stage);
+                else face_flux_3d_kernel<false, false><<<faces, block, 0, stream>>>(device, stage);
+            }
+            if (a.sst) gather_3d_kernel<true><<<cells, block, 0, stream>>>(device, stage);
+            else gather_3d_kernel<false><<<cells, block, 0, stream>>>(device, stage);
         }
         if (s.chem) {
             if (a.neq) {

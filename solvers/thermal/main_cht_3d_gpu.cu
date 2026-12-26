@@ -58,6 +58,8 @@ struct ChtConfig {
     int lbm_steps = 4000;
     int cht_iters = 6000;
     double omega_sor = 1.80;
+    std::string solver = "bicgstab"; // "bicgstab" or "sor"
+    double tol = 1e-10;
     int save_vtk = 0;
     std::string out_prefix = "cht_out";
 };
@@ -84,6 +86,8 @@ ChtConfig parse_args(int argc, char** argv) {
         else if (k == "--lbm_steps") c.lbm_steps = std::stoi(need(i));
         else if (k == "--cht_iters") c.cht_iters = std::stoi(need(i));
         else if (k == "--omega") c.omega_sor = std::stod(need(i));
+        else if (k == "--solver") c.solver = need(i);
+        else if (k == "--tol") c.tol = std::stod(need(i));
         else if (k == "--save_vtk") c.save_vtk = std::stoi(need(i));
         else if (k == "--out") c.out_prefix = need(i);
         else throw std::invalid_argument("unknown option: " + k);
@@ -395,6 +399,172 @@ void add_tin_kernel(double* __restrict__ T, double t_in, size_t n) {
     if (idx < n) T[idx] += t_in;
 }
 
+
+// ---------------------------------------------------------------------------
+// GPU Preconditioned BiCGSTAB Operators (Handles Non-Symmetric Advection + 7,885:1 k-Jump)
+__global__ __launch_bounds__(256)
+void cht_spmv_tiled_kernel(
+    const double* __restrict__ x,
+    double* __restrict__ y,
+    const Stencil64* __restrict__ wa,
+    const Stencil64* __restrict__ wb,
+    int nx, int ny, int nz, int periodic_y
+) {
+    __shared__ double sX[TBZ + 2][TBY + 2][TBX + 2];
+    const int tx = threadIdx.x, ty = threadIdx.y, tz = threadIdx.z;
+    const int i = blockIdx.x * TBX + tx;
+    const int j = blockIdx.y * TBY + ty;
+    const int k = blockIdx.z * TBZ + tz;
+    const int sx = tx + 1, sy = ty + 1, sz = tz + 1;
+
+    auto load_x = [&](int gi, int gj, int gk) -> double {
+        if (periodic_y) gj = (gj + ny) % ny;
+        if (gi < 0 || gi >= nx || gj < 0 || gj >= ny || gk < 0 || gk >= nz) return 0.0;
+        return x[(static_cast<size_t>(gk) * ny + gj) * nx + gi];
+    };
+
+    sX[sz][sy][sx] = load_x(i, j, k);
+    if (tx == 0)       sX[sz][sy][0]       = load_x(i - 1, j, k);
+    if (tx == TBX - 1) sX[sz][sy][TBX + 1] = load_x(i + 1, j, k);
+    if (ty == 0)       sX[sz][0][sx]       = load_x(i, j - 1, k);
+    if (ty == TBY - 1) sX[sz][TBY + 1][sx] = load_x(i, j + 1, k);
+    if (tz == 0)       sX[0][sy][sx]       = load_x(i, j, k - 1);
+    if (tz == TBZ - 1) sX[TBZ + 1][sy][sx] = load_x(i, j, k + 1);
+    __syncthreads();
+
+    if (i >= nx || j >= ny || k >= nz) return;
+    const size_t idx = (static_cast<size_t>(k) * ny + j) * nx + i;
+    const Stencil64 vb = load_s4(wb + idx);
+    if (vb.w == 0.0) { y[idx] = 0.0; return; }
+    const Stencil64 va = load_s4(wa + idx);
+
+    y[idx] = sX[sz][sy][sx]
+           - (va.x * sX[sz][sy][sx - 1] + va.y * sX[sz][sy][sx + 1]
+            + va.z * sX[sz][sy - 1][sx] + va.w * sX[sz][sy + 1][sx]
+            + vb.x * sX[sz - 1][sy][sx] + vb.y * sX[sz + 1][sy][sx]);
+}
+
+__global__ __launch_bounds__(256)
+void cht_precond_rbsor_tiled_kernel(
+    double* __restrict__ z,
+    const double* __restrict__ rhs_in,
+    const Stencil64* __restrict__ wa,
+    const Stencil64* __restrict__ wb,
+    int nx, int ny, int nz, int periodic_y, int color
+) {
+    __shared__ double sZ[TBZ + 2][TBY + 2][TBX + 2];
+    const int tx = threadIdx.x, ty = threadIdx.y, tz = threadIdx.z;
+    const int i = blockIdx.x * TBX + tx;
+    const int j = blockIdx.y * TBY + ty;
+    const int k = blockIdx.z * TBZ + tz;
+    const int sx = tx + 1, sy = ty + 1, sz = tz + 1;
+
+    auto load_z = [&](int gi, int gj, int gk) -> double {
+        if (periodic_y) gj = (gj + ny) % ny;
+        if (gi < 0 || gi >= nx || gj < 0 || gj >= ny || gk < 0 || gk >= nz) return 0.0;
+        return z[(static_cast<size_t>(gk) * ny + gj) * nx + gi];
+    };
+
+    sZ[sz][sy][sx] = load_z(i, j, k);
+    if (tx == 0)       sZ[sz][sy][0]       = load_z(i - 1, j, k);
+    if (tx == TBX - 1) sZ[sz][sy][TBX + 1] = load_z(i + 1, j, k);
+    if (ty == 0)       sZ[sz][0][sx]       = load_z(i, j - 1, k);
+    if (ty == TBY - 1) sZ[sz][TBY + 1][sx] = load_z(i, j + 1, k);
+    if (tz == 0)       sZ[0][sy][sx]       = load_z(i, j, k - 1);
+    if (tz == TBZ - 1) sZ[TBZ + 1][sy][sx] = load_z(i, j, k + 1);
+    __syncthreads();
+
+    if (i >= nx || j >= ny || k >= nz) return;
+    if (((i + j + k) & 1) != color) return;
+    const size_t idx = (static_cast<size_t>(k) * ny + j) * nx + i;
+    const Stencil64 vb = load_s4(wb + idx);
+    if (vb.w == 0.0) return;
+    const Stencil64 va = load_s4(wa + idx);
+
+    const double z_new = rhs_in[idx]
+                       + va.x * sZ[sz][sy][sx - 1] + va.y * sZ[sz][sy][sx + 1]
+                       + va.z * sZ[sz][sy - 1][sx] + va.w * sZ[sz][sy + 1][sx]
+                       + vb.x * sZ[sz - 1][sy][sx] + vb.y * sZ[sz + 1][sy][sx];
+    // Stationary linear preconditioner: omega = 1.0 (fluid) or 1.4 (solid)
+    const double w_pre = (vb.w > 1.05) ? 1.4 : 1.0;
+    const double zc = sZ[sz][sy][sx];
+    z[idx] = zc + w_pre * (z_new - zc);
+}
+
+__device__ __forceinline__ double warp_reduce_sum(double v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+    return v;
+}
+
+__global__ __launch_bounds__(256)
+void cht_extract_rhs_kernel(const Stencil64* __restrict__ wb, double* __restrict__ b, double* __restrict__ r, double* __restrict__ rhat, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        const Stencil64 vb = load_s4(wb + idx);
+        const double val = (vb.w != 0.0) ? vb.z : 0.0;
+        b[idx] = val; r[idx] = val; rhat[idx] = val;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void cht_dot1_kernel(const double* __restrict__ a, const double* __restrict__ b, double* __restrict__ out, size_t n) {
+    __shared__ double sm[8];
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    double v = (idx < n) ? (a[idx] * b[idx]) : 0.0;
+    v = warp_reduce_sum(v);
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        double s = sm[threadIdx.x];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_down_sync(0xff, s, off);
+        if (threadIdx.x == 0) atomicAdd(out, s);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void cht_dot2_kernel(const double* __restrict__ t, const double* __restrict__ s, double* __restrict__ out2, size_t n) {
+    __shared__ double sm0[8], sm1[8];
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    double v0 = 0.0, v1 = 0.0;
+    if (idx < n) { double ti = t[idx]; v0 = ti * s[idx]; v1 = ti * ti; }
+    v0 = warp_reduce_sum(v0);
+    v1 = warp_reduce_sum(v1);
+    if ((threadIdx.x & 31) == 0) { sm0[threadIdx.x >> 5] = v0; sm1[threadIdx.x >> 5] = v1; }
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        double a0 = sm0[threadIdx.x], a1 = sm1[threadIdx.x];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            a0 += __shfl_down_sync(0xff, a0, off);
+            a1 += __shfl_down_sync(0xff, a1, off);
+        }
+        if (threadIdx.x == 0) { atomicAdd(out2 + 0, a0); atomicAdd(out2 + 1, a1); }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void cht_bicg_p_kernel(double* __restrict__ p, const double* __restrict__ r, const double* __restrict__ v, double beta, double omega, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) p[idx] = r[idx] + beta * (p[idx] - omega * v[idx]);
+}
+
+__global__ __launch_bounds__(256)
+void cht_bicg_s_kernel(double* __restrict__ s, const double* __restrict__ r, const double* __restrict__ v, double alpha, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) s[idx] = r[idx] - alpha * v[idx];
+}
+
+__global__ __launch_bounds__(256)
+void cht_bicg_xr_kernel(double* __restrict__ x, double* __restrict__ r, const double* __restrict__ phat, const double* __restrict__ shat, const double* __restrict__ s, const double* __restrict__ t, double alpha, double omega, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        x[idx] += alpha * phat[idx] + omega * shat[idx];
+        r[idx] = s[idx] - omega * t[idx];
+    }
+}
+
 void write_cht_vtk(const std::string& path, int nx, int ny, int nz, double dx,
                    const std::vector<double>& T, const std::vector<float>& ux,
                    const std::vector<uint8_t>& flags, double u_scale) {
@@ -601,50 +771,136 @@ int main(int argc, char** argv) {
         cudaStream_t stream;
         cudaStreamCreate(&stream);
 
-        const int fp32_iters = (c.cht_iters * 4) / 5;
-        const int fp64_iters = c.cht_iters - fp32_iters;
-        const int batch = 200;
+        int bicg_iters_used = 0;
+        double bicg_rel_res = 0.0;
+        if (c.solver == "bicgstab") {
+            // Preconditioned BiCGSTAB (6-sweep RB-SOR preconditioner, FP64 exact conservation)
+            double *db = nullptr, *dr = nullptr, *drhat = nullptr, *dp = nullptr, *dphat = nullptr;
+            double *dv = nullptr, *ds = nullptr, *dshat = nullptr, *dt = nullptr, *dred = nullptr;
+            cudaMalloc(&db, n * sizeof(double));
+            cudaMalloc(&dr, n * sizeof(double));
+            cudaMalloc(&drhat, n * sizeof(double));
+            cudaMalloc(&dp, n * sizeof(double));
+            cudaMalloc(&dphat, n * sizeof(double));
+            cudaMalloc(&dv, n * sizeof(double));
+            cudaMalloc(&ds, n * sizeof(double));
+            cudaMalloc(&dshat, n * sizeof(double));
+            cudaMalloc(&dt, n * sizeof(double));
+            cudaMalloc(&dred, 2 * sizeof(double));
+            cudaMemsetAsync(dp, 0, n * sizeof(double), stream);
+            cudaMemsetAsync(dv, 0, n * sizeof(double), stream);
 
-        // Stage 2A: FP32 Tiled Precomputed RB-SOR (CUDA Graph)
-        if (fp32_iters > 0) {
-            cudaGraph_t g32; cudaGraphExec_t ge32;
-            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-            for (int b = 0; b < batch; ++b) {
-                cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 0);
-                cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 1);
-            }
-            cudaStreamEndCapture(stream, &g32);
-            cudaGraphInstantiate(&ge32, g32, nullptr, nullptr, 0);
-            for (int g = 0; g < fp32_iters / batch; ++g) cudaGraphLaunch(ge32, stream);
-            for (int rem = 0; rem < (fp32_iters % batch); ++rem) {
-                cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 0);
-                cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 1);
-            }
-            promote_theta_f32_to_f64_kernel<<<blocks, threads, 0, stream>>>(dT_f, dT, n);
-            cudaStreamSynchronize(stream);
-            cudaGraphExecDestroy(ge32);
-            cudaGraphDestroy(g32);
-        }
+            cht_extract_rhs_kernel<<<blocks, threads, 0, stream>>>(dw64_b, db, dr, drhat, n);
+            auto dot1 = [&](const double* a, const double* b) -> double {
+                double h = 0.0;
+                cudaMemsetAsync(dred, 0, sizeof(double), stream);
+                cht_dot1_kernel<<<blocks, threads, 0, stream>>>(a, b, dred, n);
+                cudaMemcpyAsync(&h, dred, sizeof(double), cudaMemcpyDeviceToHost, stream);
+                cudaStreamSynchronize(stream);
+                return h;
+            };
+            auto dot2 = [&](const double* t_vec, const double* s_vec, double& ts, double& tt) {
+                double h[2] = {0.0, 0.0};
+                cudaMemsetAsync(dred, 0, 2 * sizeof(double), stream);
+                cht_dot2_kernel<<<blocks, threads, 0, stream>>>(t_vec, s_vec, dred, n);
+                cudaMemcpyAsync(h, dred, 2 * sizeof(double), cudaMemcpyDeviceToHost, stream);
+                cudaStreamSynchronize(stream);
+                ts = h[0]; tt = h[1];
+            };
+            // Capture 6-sweep RB-SOR preconditioner into a CUDA Graph for zero launch overhead
+            const int pre_sweeps = 6;
+            auto make_precond_graph = [&](double* z_buf, const double* rhs_buf) -> cudaGraphExec_t {
+                cudaGraph_t g; cudaGraphExec_t ge;
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+                cudaMemsetAsync(z_buf, 0, n * sizeof(double), stream);
+                for (int sw = 0; sw < pre_sweeps; ++sw) {
+                    cht_precond_rbsor_tiled_kernel<<<g3, b3, 0, stream>>>(z_buf, rhs_buf, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                    cht_precond_rbsor_tiled_kernel<<<g3, b3, 0, stream>>>(z_buf, rhs_buf, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 1);
+                }
+                cudaStreamEndCapture(stream, &g);
+                cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0);
+                cudaGraphDestroy(g);
+                return ge;
+            };
+            cudaGraphExec_t pre_p = make_precond_graph(dphat, dp);
+            cudaGraphExec_t pre_s = make_precond_graph(dshat, ds);
 
-        // Stage 2B: FP64 Exact Defect-Correction Polish (CUDA Graph)
-        if (fp64_iters > 0) {
-            cudaGraph_t g64; cudaGraphExec_t ge64;
-            cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-            for (int b = 0; b < batch; ++b) {
-                cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 0);
-                cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 1);
+            double b_norm = std::sqrt(std::max(1e-30, dot1(db, db)));
+            double rho_old = 1.0, alpha = 1.0, omega = 1.0;
+            const int max_bicg = std::min(c.cht_iters, 5000);
+            for (int it = 1; it <= max_bicg; ++it) {
+                bicg_iters_used = it;
+                double rho_new = dot1(drhat, dr);
+                if (std::abs(rho_new) < 1e-30) break;
+                double beta = (it == 1) ? 0.0 : ((rho_new / rho_old) * (alpha / omega));
+                cht_bicg_p_kernel<<<blocks, threads, 0, stream>>>(dp, dr, dv, beta, omega, n);
+                cudaGraphLaunch(pre_p, stream);
+                cht_spmv_tiled_kernel<<<g3, b3, 0, stream>>>(dphat, dv, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y);
+                double rhat_v = dot1(drhat, dv);
+                if (std::abs(rhat_v) < 1e-30) break;
+                alpha = rho_new / rhat_v;
+                cht_bicg_s_kernel<<<blocks, threads, 0, stream>>>(ds, dr, dv, alpha, n);
+                cudaGraphLaunch(pre_s, stream);
+                cht_spmv_tiled_kernel<<<g3, b3, 0, stream>>>(dshat, dt, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y);
+                double ts = 0.0, tt = 0.0;
+                dot2(dt, ds, ts, tt);
+                omega = (tt > 1e-30) ? (ts / tt) : 0.0;
+                cht_bicg_xr_kernel<<<blocks, threads, 0, stream>>>(dT, dr, dphat, dshat, ds, dt, alpha, omega, n);
+                rho_old = rho_new;
+                if ((it % 10) == 0 || it == max_bicg) {
+                    bicg_rel_res = std::sqrt(std::max(0.0, dot1(dr, dr))) / b_norm;
+                    if (bicg_rel_res < c.tol) break;
+                }
             }
-            cudaStreamEndCapture(stream, &g64);
-            cudaGraphInstantiate(&ge64, g64, nullptr, nullptr, 0);
-            for (int g = 0; g < fp64_iters / batch; ++g) cudaGraphLaunch(ge64, stream);
-            for (int rem = 0; rem < (fp64_iters % batch); ++rem) {
-                cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 0);
-                cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 1);
+            cudaGraphExecDestroy(pre_p);
+            cudaGraphExecDestroy(pre_s);
+            cudaFree(db); cudaFree(dr); cudaFree(drhat); cudaFree(dp); cudaFree(dphat);
+            cudaFree(dv); cudaFree(ds); cudaFree(dshat); cudaFree(dt); cudaFree(dred);
+        } else {
+            const int fp32_iters = (c.cht_iters * 4) / 5;
+            const int fp64_iters = c.cht_iters - fp32_iters;
+            const int batch = 200;
+
+            if (fp32_iters > 0) {
+                cudaGraph_t g32; cudaGraphExec_t ge32;
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+                for (int b = 0; b < batch; ++b) {
+                    cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                    cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 1);
+                }
+                cudaStreamEndCapture(stream, &g32);
+                cudaGraphInstantiate(&ge32, g32, nullptr, nullptr, 0);
+                for (int g = 0; g < fp32_iters / batch; ++g) cudaGraphLaunch(ge32, stream);
+                for (int rem = 0; rem < (fp32_iters % batch); ++rem) {
+                    cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                    cht_sor_precomp_tiled_kernel<float, float4><<<g3, b3, 0, stream>>>(dT_f, dw32_a, dw32_b, c.nx, c.ny, c.nz, periodic_y, 1);
+                }
+                promote_theta_f32_to_f64_kernel<<<blocks, threads, 0, stream>>>(dT_f, dT, n);
+                cudaStreamSynchronize(stream);
+                cudaGraphExecDestroy(ge32);
+                cudaGraphDestroy(g32);
             }
-            cudaStreamSynchronize(stream);
-            cudaGraphExecDestroy(ge64);
-            cudaGraphDestroy(g64);
+
+            if (fp64_iters > 0) {
+                cudaGraph_t g64; cudaGraphExec_t ge64;
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+                for (int b = 0; b < batch; ++b) {
+                    cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                    cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 1);
+                }
+                cudaStreamEndCapture(stream, &g64);
+                cudaGraphInstantiate(&ge64, g64, nullptr, nullptr, 0);
+                for (int g = 0; g < fp64_iters / batch; ++g) cudaGraphLaunch(ge64, stream);
+                for (int rem = 0; rem < (fp64_iters % batch); ++rem) {
+                    cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 0);
+                    cht_sor_precomp_tiled_kernel<double, Stencil64><<<g3, b3, 0, stream>>>(dT, dw64_a, dw64_b, c.nx, c.ny, c.nz, periodic_y, 1);
+                }
+                cudaStreamSynchronize(stream);
+                cudaGraphExecDestroy(ge64);
+                cudaGraphDestroy(g64);
+            }
         }
+        (void)bicg_iters_used; (void)bicg_rel_res;
 
         add_tin_kernel<<<blocks, threads, 0, stream>>>(dT, c.t_in, n);
         cudaStreamSynchronize(stream);
@@ -684,7 +940,7 @@ int main(int argc, char** argv) {
 
         std::cout << std::fixed << std::setprecision(4)
                   << "scene=" << c.scene << " grid=" << c.nx << "x" << c.ny << "x" << c.nz
-                  << " t_lbm=" << t_lbm << "s t_cht=" << t_cht << "s"
+                  << " solver=" << c.solver << " iters=" << bicg_iters_used << " res=" << std::scientific << std::setprecision(2) << bicg_rel_res << std::fixed << std::setprecision(4) << " t_lbm=" << t_lbm << "s t_cht=" << t_cht << "s"
                   << " Q_in=" << Q_total_in << "W Q_out=" << Q_out << "W imbal=" << imbal_pct << "%"
                   << " T_max=" << T_max << "K dP=" << dP_pa << "Pa";
 

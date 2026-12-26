@@ -391,15 +391,21 @@ __device__ inline float hllc_fp32(const Side& l, const Side& r, F3 n, float wn, 
 }
 
 // 先计算 k、ω 的对流通量，再用修正后的面梯度求黏性通量。
-template <bool Profile>
+template <bool Profile, bool Sst>
 __device__ inline void viscous_fp32(const Step& d, int f, int i, int j, int bc, F3 dx, F3 n, float vy,
                                     float mass, Flux& out) {
     int other = j >= 0 ? j : i;
-    float ak = d.at(K, i), aw = d.at(Omega, i);
-    float bk = bc == Inflow ? float(face_state<Profile>(d, f).q[K]) : d.at(K, other);
-    float bw = bc == Inflow ? float(face_state<Profile>(d, f).q[Omega]) : d.at(Omega, other);
-    out.f[NVAR3D] = d.sst ? mass * (mass >= 0 ? ak : bk) : 0.f;
-    out.f[NVAR3D + 1] = d.sst ? mass * (mass >= 0 ? aw : bw) : 0.f;
+    float ak = 0.f, aw = 0.f, bk = 0.f, bw = 0.f;
+    if constexpr (Sst) {
+        ak = d.at(K, i); aw = d.at(Omega, i);
+        bk = bc == Inflow ? float(face_state<Profile>(d, f).q[K]) : d.at(K, other);
+        bw = bc == Inflow ? float(face_state<Profile>(d, f).q[Omega]) : d.at(Omega, other);
+        out.f[NVAR3D] = mass * (mass >= 0 ? ak : bk);
+        out.f[NVAR3D + 1] = mass * (mass >= 0 ? aw : bw);
+    } else {
+        out.f[NVAR3D] = 0.f;
+        out.f[NVAR3D + 1] = 0.f;
+    }
     // 滑移壁、对称面和出口没有附加黏性通量。
     if (bc == Slip || bc == Symmetry || bc == Outflow || bc == PressureOutlet)
         return;
@@ -418,8 +424,10 @@ __device__ inline void viscous_fp32(const Step& d, int f, int i, int j, int bc, 
         b = reflect(a, n, vy, true);
         float dist = fmaxf(1.e-12f, fabsf(dot(dx, n)));
         dx = dx * 2.f;
-        bk = -ak;
-        bw = 120.f * l.mu / (rho * 0.075f * sq(dist)) - aw;
+        if constexpr (Sst) {
+            bk = -ak;
+            bw = 120.f * l.mu / (rho * 0.075f * sq(dist)) - aw;
+        }
     }
     float dn = dot(dx, n);
     float inv = fabsf(dn) * rsqrtf(dot(dx, dx)) > 1.e-12f ? __fdividef(1.f, dn) : 0.f;
@@ -432,22 +440,23 @@ __device__ inline void viscous_fp32(const Step& d, int f, int i, int j, int bc, 
     F3 stress = F3{dot(u, n), dot(v, n), dot(w, n)} + u * n.x + v * n.y + w * n.z -
                 n * ((2.f / 3.f) * (u.x + v.y + w.z));
     stress = stress * mu;
-    if (d.sst && !wall)
-        stress = stress - n * ((rho * ak + rhob * bk) / 3.f);
+    if constexpr (Sst) {
+        if (!wall) stress = stress - n * ((rho * ak + rhob * bk) / 3.f);
+    }
     float heat =
         wall ? 0.f : 0.5f * (l.conduct + r.conduct) * dot(corrected(Temp, tb - d.at(Temp, i)), n);
     out.f[IDX3_RHOU] -= stress.x;
     out.f[IDX3_RHOV] -= stress.y;
     out.f[IDX3_RHOW] -= stress.z;
     out.f[IDX3_RHOE] -= dot(bc == Inflow ? b : (a + b) * 0.5f, stress) + heat;
-    if (d.sst) {
+    if constexpr (Sst) {
         out.f[NVAR3D] -= (wall ? l.mu : 0.5f * (l.dk + r.dk)) * dot(corrected(K, bk - ak), n);
         out.f[NVAR3D + 1] -= (wall ? l.mu : 0.5f * (l.dw + r.dw)) * dot(corrected(Omega, bw - aw), n);
     }
 }
 
 // 每个面只计算一次，写回四组 float4，供左右单元共用。
-template <bool Profile>
+template <bool Profile, bool Sst>
 __global__ void __launch_bounds__(256) face_flux_3d_kernel(const Control* ctl, bool stage) {
     int f = blockIdx.x * blockDim.x + threadIdx.x;
     const Step& d = ctl->current();
@@ -493,7 +502,7 @@ __global__ void __launch_bounds__(256) face_flux_3d_kernel(const Control* ctl, b
         out.f[IDX3_RHOW] = pw * n.z;
         out.f[IDX3_RHOE] = pw * wn;
     }
-    viscous_fp32<Profile>(d, f, i, j, bc, x - y, n, vy, mass, out);
+    viscous_fp32<Profile, Sst>(d, f, i, j, bc, x - y, n, vy, mass, out);
 #pragma unroll
     for (int k = 0; k < FLUX_SIZE; k += 4) {
         float area = normal.w;
