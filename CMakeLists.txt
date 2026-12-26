@@ -51,3 +51,22 @@ if(HFOAM_BUILD_THERMAL)
   target_include_directories(hfoam_thermal_3d_gpu PRIVATE ${HFOAM_INCLUDE_DIRS})
   target_compile_options(hfoam_thermal_3d_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
 endif()
+
+option(HFOAM_BUILD_INCOMPRESSIBLE "Build 3D D3Q19 incompressible LBM solvers" ON)
+option(HFOAM_LBM_FP32             "Compile D3Q19 LBM in FP32 for high-MLUPS benchmarking" OFF)
+
+if(HFOAM_BUILD_INCOMPRESSIBLE)
+  add_executable(hfoam_lbm_3d_cpu solvers/incompressible/main_lbm_3d_cpu.cpp)
+  target_include_directories(hfoam_lbm_3d_cpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/solvers/incompressible")
+  target_compile_options(hfoam_lbm_3d_cpu PRIVATE -O3)
+  target_link_libraries(hfoam_lbm_3d_cpu PRIVATE OpenMP::OpenMP_CXX)
+
+  add_executable(hfoam_lbm_3d_gpu solvers/incompressible/main_lbm_3d_gpu.cu)
+  target_include_directories(hfoam_lbm_3d_gpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/solvers/incompressible")
+  target_compile_options(hfoam_lbm_3d_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+
+  if(HFOAM_LBM_FP32)
+    target_compile_definitions(hfoam_lbm_3d_cpu PRIVATE HFOAM_LBM_FP32)
+    target_compile_definitions(hfoam_lbm_3d_gpu PRIVATE HFOAM_LBM_FP32)
+  endif()
+endif()
