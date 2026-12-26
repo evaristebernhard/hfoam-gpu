@@ -174,12 +174,12 @@ inline void build_scene_flags(const LbmConfig& c, std::vector<uint8_t>& flags, d
         for (int j = 0; j < c.ny; ++j) {
             for (int i = 0; i < c.nx; ++i) {
                 const size_t idx = (static_cast<size_t>(k) * c.ny + j) * c.nx + i;
-                if (i == 0) { flags[idx] = INLET; continue; }
-                if (i == c.nx - 1) { flags[idx] = OUTLET; continue; }
                 if (j == 0 || j == c.ny - 1 || k == 0 || k == c.nz - 1) {
                     flags[idx] = SOLID;
                     continue;
                 }
+                if (i == 0) { flags[idx] = INLET; continue; }
+                if (i == c.nx - 1) { flags[idx] = OUTLET; continue; }
                 if (c.scene == "cylinder") {
                     double dx = i - cx, dy = j - cy;
                     if (dx * dx + dy * dy <= rad * rad) flags[idx] = OBSTACLE;

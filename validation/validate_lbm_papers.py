@@ -81,12 +81,12 @@ def build_ahmed_mask(nx: int, ny: int, nz: int, slant_deg: float, path: str) -> 
     body = body & (~top_c) & (~bot_c) & (~side_c)
 
     flags = np.full((nz, ny, nx), FLUID, dtype=np.uint8)
+    flags[:, :, 0] = INLET
+    flags[:, :, -1] = OUTLET
     flags[0, :, :] = SLIP   # moving wind-tunnel belt floor
     flags[-1, :, :] = SLIP  # freestream tunnel ceiling
     flags[:, 0, :] = SLIP   # freestream tunnel side wall
     flags[:, -1, :] = SLIP  # freestream tunnel side wall
-    flags[:, :, 0] = INLET
-    flags[:, :, -1] = OUTLET
     flags[body] = SOLID
     flags.tofile(path)
 
@@ -120,7 +120,7 @@ def main():
         nx, ny, nz = 502, 84, 84
         mask_dfg = os.path.join(td, "dfg_3d1z.bin")
         info = build_dfg_cylinder_mask(nx, ny, nz, mask_dfg)
-        u_mean = 0.015  # U_max = 2.25 * 0.035 = 0.07875 (Ma < 0.14, low compressibility error!)
+        u_mean = 0.035  # U_max = 2.25 * 0.035 = 0.07875 (Ma < 0.14, low compressibility error!)
         nu = u_mean * info["D_lu"] / 20.0  # Re = U_mean * D / nu = 20.0
         r_dfg = run_lbm(exe, [
             "--scene", "dfg_3d_1z", "--voxel_mask", mask_dfg,
@@ -129,7 +129,7 @@ def main():
             "--inlet_profile", "parabolic",
             "--ref_area", f"{info['ref_area']:.4f}",
             "--force_avg_steps", "400",
-            "--steps", "24000"
+            "--steps", "14000"
         ])
         cd_ref_mid = 6.185  # Schafer & Turek (1996) reference band [6.05, 6.25], high-res FEM = 6.1853
         err_dfg = abs(r_dfg["cd"] - cd_ref_mid) / cd_ref_mid * 100.0

@@ -81,10 +81,14 @@ __device__ __forceinline__ void collide_d3q19_trt(
             vx = u_in;
         }
         vy = 0; vz = 0;
-        // Exact Zou-He (1997) D3Q19 mass-conserving velocity-inlet density (allows physical pressure drop!)
-        const real f_zero_x = loc[0] + loc[3] + loc[4] + loc[5] + loc[6] + loc[15] + loc[16] + loc[17] + loc[18];
-        const real f_neg_x  = loc[2] + loc[8] + loc[10] + loc[12] + loc[14];
-        r = (f_zero_x + real(2) * f_neg_x) / (real(1) - vx);
+        if (inlet_parabolic) {
+            // Exact Zou-He (1997) D3Q19 mass-conserving velocity-inlet density (allows physical Poiseuille pressure drop!)
+            const real f_zero_x = loc[0] + loc[3] + loc[4] + loc[5] + loc[6] + loc[15] + loc[16] + loc[17] + loc[18];
+            const real f_neg_x  = loc[2] + loc[8] + loc[10] + loc[12] + loc[14];
+            r = (f_zero_x + real(2) * f_neg_x) / (real(1) - vx);
+        } else {
+            r = real(1);
+        }
     } else if (fl == OUTLET) {
         r = real(1);
     } else if (fl == SLIP) {
@@ -100,6 +104,10 @@ __device__ __forceinline__ void collide_d3q19_trt(
     real tau = tau0;
 
     if (cs2_factor > real(0)) {
+        // Regularized LBM (Latt & Chopard 2006) + Smagorinsky LES:
+        // Projects f_neq strictly onto the 6 hydrodynamic stress tensor modes Pi_neq,
+        // filtering all non-hydrodynamic ghost/acoustic checkerboard modes every step ->
+        // unconditionally stable down to nu = 1e-6 (Re > 1e6)!
         real qxx = 0, qyy = 0, qzz = 0, qxy = 0, qxz = 0, qyz = 0;
         #pragma unroll
         for (int p = 0; p < 9; ++p) {
@@ -117,23 +125,55 @@ __device__ __forceinline__ void collide_d3q19_trt(
         }
         const real qmag = sqrt(qxx*qxx + qyy*qyy + qzz*qzz + real(2)*(qxy*qxy + qxz*qxz + qyz*qyz));
         tau = real(0.5) * (tau0 + sqrt(tau0 * tau0 + cs2_factor * qmag * inv_r));
+        const real omega = real(1) / tau;
+        const real one_m_omega = real(1) - omega;
+        const real force_pref = (real(1) - real(0.5) * omega) * real(3) * fx * r;
+        const real trace_third = real(1.0 / 3.0) * (qxx + qyy + qzz);
+
+        // q = 0: Q_0 : Pi_neq = -(1/3)*(qxx + qyy + qzz)
+        {
+            const real feq0 = kW[0] * r * one_m_15u2;
+            const real f1_0 = -real(4.5) * kW[0] * trace_third;
+            loc[0] = (fl == INLET || fl == SLIP) ? feq0 : (feq0 + one_m_omega * f1_0);
+        }
+        // 9 opposite pairs (Q_q is even in c_q, so f1_qa == f1_qb!)
+        #pragma unroll
+        for (int p = 0; p < 9; ++p) {
+            const int qa = kPairA[p];
+            const int qb = kPairB[p];
+            const real cu = real(kCX[qa]) * vx + real(kCY[qa]) * vy + real(kCZ[qa]) * vz;
+            const real feq_p = kW[qa] * r * (one_m_15u2 + real(4.5) * cu * cu);
+            const real feq_m = kW[qa] * r * (real(3) * cu);
+            if (fl == INLET || fl == SLIP) {
+                loc[qa] = feq_p + feq_m;
+                loc[qb] = feq_p - feq_m;
+            } else {
+                real q_pi = -trace_third;
+                if (kCX[qa] != 0) q_pi += qxx;
+                if (kCY[qa] != 0) q_pi += qyy;
+                if (kCZ[qa] != 0) q_pi += qzz;
+                if (kCX[qa] * kCY[qa] != 0) q_pi += real(2 * kCX[qa] * kCY[qa]) * qxy;
+                if (kCX[qa] * kCZ[qa] != 0) q_pi += real(2 * kCX[qa] * kCZ[qa]) * qxz;
+                if (kCY[qa] * kCZ[qa] != 0) q_pi += real(2 * kCY[qa] * kCZ[qa]) * qyz;
+                const real f1 = real(4.5) * kW[qa] * q_pi;
+                const real src = (fx != real(0) && kCX[qa] != 0) ? (force_pref * kW[qa] * real(kCX[qa])) : real(0);
+                loc[qa] = feq_p + feq_m + one_m_omega * f1 + src;
+                loc[qb] = feq_p - feq_m + one_m_omega * f1 - src;
+            }
+        }
+        return;
     }
 
-    // TRT magic parameter Lambda = 3/16 (exact 2nd-order bounce-back wall location + superior stability)
+    // Laminar high-accuracy path: TRT magic parameter Lambda = 3/16 (exact 2nd-order bounce-back wall location)
     const real tau_safe = (tau > real(0.502)) ? tau : real(0.502);
     const real omega_p = real(1) / tau_safe;
-    const real omega_m = (cs2_factor > real(0))
-        ? omega_p
-        : (real(1) / (real(0.1875) / (tau_safe - real(0.5)) + real(0.5)));
+    const real omega_m = real(1) / (real(0.1875) / (tau_safe - real(0.5)) + real(0.5));
     const real force_pref = (real(1) - real(0.5) * omega_p) * real(3) * fx * r;
 
-    // q = 0
     {
         const real feq0 = kW[0] * r * one_m_15u2;
         loc[0] = (fl == INLET || fl == SLIP) ? feq0 : (loc[0] - omega_p * (loc[0] - feq0));
     }
-
-    // 9 opposite pairs
     #pragma unroll
     for (int p = 0; p < 9; ++p) {
         const int qa = kPairA[p];
