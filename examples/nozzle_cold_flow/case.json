@@ -1,0 +1,36 @@
+{
+  "name": "delaval_nozzle_air",
+  "solver": "odw3d_gpu",
+  "mesh": {
+    "type": "gmsh",
+    "file": "nozzle.msh"
+  },
+  "physics": {
+    "mode": "eq",
+    "chem": false,
+    "turb": 2
+  },
+  "time": {
+    "tend": 2.0e-4,
+    "cfl": 0.45
+  },
+  "boundaries": {
+    "inlet": {"type": "total_inlet", "pt": 400000, "tt": 300},
+    "outlet": {"type": "pressure_outlet", "p": 101325},
+    "wall": "noslip_wall",
+    "symmetry": "symmetry"
+  },
+  "probes": {
+    "patch_stats": true,
+    "wall_forces": true,
+    "check_conservation": true,
+    "planes": [
+      {"name": "throat", "axis": "x", "coord": 0.035}
+    ]
+  },
+  "output": {
+    "dir": "results",
+    "prefix": "nozzle",
+    "perf_json": "perf.json"
+  }
+}

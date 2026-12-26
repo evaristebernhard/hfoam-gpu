@@ -1,0 +1,13 @@
+build/
+*.o
+*.vtk
+*.vtu
+*.dat
+*.bin
+*.msh
+*.png
+*.mp4
+__pycache__/
+*.pyc
+.odw-mech
+results/
